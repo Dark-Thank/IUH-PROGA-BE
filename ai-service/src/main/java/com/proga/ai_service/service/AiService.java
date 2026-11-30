@@ -19,6 +19,8 @@ public interface AiService {
 
     AiChatMessageResponse analyzePmProgressAndRisk(long spaceId);
 
+    SynthesizedReportResponse synthesizeWeeklyProgressReport(long spaceId, Long sprintId);
+
     AiChatMessageResponse getTechnicalAdvice(long taskId, String problemDescription);
 
     void harvestKnowledge(KnowledgeHarvestRequest request);
