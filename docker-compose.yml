@@ -1,4 +1,4 @@
-version: '3.8'
+version: "3.8"
 
 services:
   # 1. PostgreSQL Database Container
@@ -38,6 +38,7 @@ services:
       - "${EUREKA_PORT:-8761}:8761"
     environment:
       - SPRING_PROFILES_ACTIVE=docker
+      - JAVA_TOOL_OPTIONS=-Xms128m -Xmx256m
 
   # 4. API Gateway (Port 8080)
   api-gateway:
@@ -49,6 +50,7 @@ services:
       - "${GATEWAY_PORT:-8080}:8080"
     environment:
       - EUREKA_SERVER_URL=${EUREKA_SERVER_URL:-http://eureka-server:8761/eureka/}
+      - JAVA_TOOL_OPTIONS=-Xms128m -Xmx256m
     depends_on:
       - eureka-server
 
@@ -66,6 +68,7 @@ services:
       - DB_PASSWORD=${POSTGRES_PASSWORD:-123456}
       - EUREKA_SERVER_URL=${EUREKA_SERVER_URL:-http://eureka-server:8761/eureka/}
       - JWT_SECRET=${JWT_SECRET:-9a4f2c8d7e1b3a5c7e9f2a4b6c8d1e3f5a7b9c1d3e5f7a9b2c4d6e8f1a3b5c7e}
+      - JAVA_TOOL_OPTIONS=-Xms128m -Xmx256m
     depends_on:
       postgres:
         condition: service_healthy
@@ -87,6 +90,7 @@ services:
       - SPRING_REDIS_HOST=${REDIS_HOST:-redis}
       - SPRING_REDIS_PORT=6379
       - EUREKA_SERVER_URL=${EUREKA_SERVER_URL:-http://eureka-server:8761/eureka/}
+      - JAVA_TOOL_OPTIONS=-Xms128m -Xmx256m
     depends_on:
       postgres:
         condition: service_healthy
@@ -109,6 +113,7 @@ services:
       - DB_PASSWORD=${POSTGRES_PASSWORD:-123456}
       - EUREKA_SERVER_URL=${EUREKA_SERVER_URL:-http://eureka-server:8761/eureka/}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - JAVA_TOOL_OPTIONS=-Xms128m -Xmx256m
     depends_on:
       postgres:
         condition: service_healthy
@@ -128,6 +133,7 @@ services:
       - DB_USERNAME=${POSTGRES_USER:-postgres}
       - DB_PASSWORD=${POSTGRES_PASSWORD:-123456}
       - EUREKA_SERVER_URL=${EUREKA_SERVER_URL:-http://eureka-server:8761/eureka/}
+      - JAVA_TOOL_OPTIONS=-Xms128m -Xmx256m
     depends_on:
       postgres:
         condition: service_healthy
