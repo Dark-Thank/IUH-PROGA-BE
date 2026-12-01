@@ -10,8 +10,10 @@ spring:
         webflux:
           globalcors:
             cors-configurations:
-              '[/**]':
-                allowedOrigins: "http://localhost:3000"
+              "[/**]":
+                allowedOriginPatterns:
+                  - "http://localhost:3000"
+                  - "https://*.vercel.app"
                 allowedMethods:
                   - GET
                   - POST
