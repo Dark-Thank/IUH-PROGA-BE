@@ -19,4 +19,10 @@ public class TaskDecompositionRequest {
     private String requirementText;
 
     private String currentTasksJson; // Real-time client-side WBS canvas state (dragged/modified tasks)
+
+    /**
+     * Explicitly indicates whether the user is adding/expanding tasks for an EXISTING ongoing space
+     * (true) versus designing a brand NEW space through the multi-turn Clarification -> Demo Plan -> WBS flow (false).
+     */
+    private Boolean existingSpaceMode;
 }
