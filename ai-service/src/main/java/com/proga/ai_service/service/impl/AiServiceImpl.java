@@ -63,8 +63,16 @@ public class AiServiceImpl implements AiService {
     private String geminiFallbackModel;
 
     private final HttpClient geminiHttpClient = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(10))
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(8))
             .build();
+
+    private static final String AI_STUDIO_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent";
+    private static final String VERTEX_EXPRESS_ENDPOINT = "https://aiplatform.googleapis.com/v1/publishers/google/models/%s:generateContent";
+
+    private volatile String cachedEndpointTemplate = null;
+    private volatile String cachedModelName = null;
+    private volatile String lastGeminiDiagnostic = "Chưa gọi AI lần nào";
 
     @Override
     @Transactional
@@ -1403,62 +1411,118 @@ public class AiServiceImpl implements AiService {
         return invokeGemini(systemPrompt, userPrompt, true);
     }
 
+    @Override
+    public Map<String, Object> checkAiHealth() {
+        long t0 = System.currentTimeMillis();
+        Map<String, Object> result = new LinkedHashMap<>();
+        String apiKey = geminiApiKey != null ? geminiApiKey.trim() : "";
+        result.put("hasApiKey", !apiKey.isEmpty() && !apiKey.startsWith("your_") && !apiKey.equals("demo_key"));
+        result.put("keyPrefix", apiKey.length() >= 4 ? apiKey.substring(0, 4) + "..." : "NONE");
+        result.put("configuredModel", geminiModel);
+        result.put("fallbackModel", geminiFallbackModel);
+
+        String reply = invokeGemini(
+                "Return valid JSON: {\"status\": \"OK\"}",
+                "ping",
+                true
+        );
+        boolean isLive = reply != null && reply.contains("OK");
+        result.put("liveGeminiConnected", isLive);
+        result.put("activeEndpoint", cachedEndpointTemplate);
+        result.put("activeModel", cachedModelName);
+        result.put("latencyMs", System.currentTimeMillis() - t0);
+        result.put("lastDiagnostic", lastGeminiDiagnostic);
+        return result;
+    }
+
     private String invokeGemini(String systemPrompt, String userPrompt, boolean jsonMode) {
         String apiKey = geminiApiKey != null ? geminiApiKey.trim() : "";
         boolean hasValidKey = !apiKey.isEmpty() && !apiKey.startsWith("your_") && !apiKey.equals("demo_key");
 
-        if (hasValidKey) {
-            List<String> modelsToTry = new ArrayList<>();
-            if (geminiModel != null && !geminiModel.isBlank()) modelsToTry.add(geminiModel.trim());
-            if (geminiFallbackModel != null && !geminiFallbackModel.isBlank()
-                    && !modelsToTry.contains(geminiFallbackModel.trim())) {
-                modelsToTry.add(geminiFallbackModel.trim());
-            }
-            if (!modelsToTry.contains("gemini-2.5-flash")) {
-                modelsToTry.add("gemini-2.5-flash");
-            }
+        if (!hasValidKey) {
+            lastGeminiDiagnostic = "GEMINI_API_KEY chưa được cấu hình hoặc đang là placeholder.";
+            log.warn(lastGeminiDiagnostic);
+            return generateMockAiResponse(systemPrompt, userPrompt);
+        }
 
+        long totalStart = System.currentTimeMillis();
+        long hardDeadlineMs = 38_000L; // Never hang past 38s (well below Axios 120s & Gateway 120s)
+
+        // FAST PATH: Immediately use cached winning (endpoint, model) pair with ZERO probing
+        if (cachedEndpointTemplate != null && cachedModelName != null) {
+            GeminiCallResult fastRes = callNativeGeminiApi(
+                    cachedEndpointTemplate, cachedModelName, apiKey, systemPrompt, userPrompt, jsonMode, true, 25);
+            if (fastRes.text != null && !fastRes.text.isBlank()) {
+                return fastRes.text;
+            }
+            // Clear cache if endpoint/model became invalid or rate-limited
+            if (fastRes.status == 401 || fastRes.status == 403 || fastRes.status == 404) {
+                cachedEndpointTemplate = null;
+                cachedModelName = null;
+            }
+        }
+
+        // Endpoint priority: AQ. keys are Vertex AI Express Mode keys; AIza keys are Google AI Studio keys
+        List<String> endpointsToTry = List.of(AI_STUDIO_ENDPOINT, VERTEX_EXPRESS_ENDPOINT);
+
+        List<String> modelsToTry = new ArrayList<>();
+        for (String candidate : List.of(
+                geminiModel != null ? geminiModel.trim() : "",
+                geminiFallbackModel != null ? geminiFallbackModel.trim() : "",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.0-flash"
+        )) {
+            if (!candidate.isEmpty() && !modelsToTry.contains(candidate)) {
+                modelsToTry.add(candidate);
+            }
+        }
+
+        for (String endpointTemplate : endpointsToTry) {
             for (String modelName : modelsToTry) {
-                String nativeResult = callNativeGeminiApi(modelName, apiKey, systemPrompt, userPrompt, jsonMode, true);
-                if (nativeResult != null && !nativeResult.isBlank()) {
-                    return nativeResult;
+                long elapsed = System.currentTimeMillis() - totalStart;
+                if (elapsed >= hardDeadlineMs) {
+                    lastGeminiDiagnostic = "Vượt quá giới hạn thời gian 38s khi gọi Gemini.";
+                    log.warn(lastGeminiDiagnostic);
+                    return generateMockAiResponse(systemPrompt, userPrompt);
+                }
+
+                int remainingSec = (int) Math.max(8, Math.min(25, (hardDeadlineMs - elapsed) / 1000));
+                GeminiCallResult res = callNativeGeminiApi(
+                        endpointTemplate, modelName, apiKey, systemPrompt, userPrompt, jsonMode, true, remainingSec);
+
+                if (res.text != null && !res.text.isBlank()) {
+                    cachedEndpointTemplate = endpointTemplate;
+                    cachedModelName = modelName;
+                    return res.text;
+                }
+
+                // If API key is rejected by this endpoint (401/403), immediately jump to the other endpoint!
+                if (res.status == 401 || res.status == 403) {
+                    log.warn("Endpoint {} rejected API key with HTTP {}, switching endpoint.", endpointTemplate, res.status);
+                    break;
                 }
             }
         }
 
-        // Secondary fallback: Spring AI ChatModel (OpenAI-compatible endpoint)
-        if (chatModel != null && hasValidKey) {
-            try {
-                long t0 = System.currentTimeMillis();
-                Prompt prompt = new Prompt(List.of(
-                        new SystemMessage(systemPrompt),
-                        new UserMessage(userPrompt)));
-                String result = chatModel.call(prompt).getResult().getOutput().getText();
-                log.info("Spring AI ChatModel succeeded in {} ms", System.currentTimeMillis() - t0);
-                if (result != null && !result.isBlank()) {
-                    return result;
-                }
-            } catch (Exception e) {
-                log.error("Spring AI ChatModel failed: {}", e.getMessage());
-            }
-        } else if (!hasValidKey) {
-            log.warn("GEMINI_API_KEY is missing or placeholder. Using local fallback engine.");
-        }
-
+        log.warn("All Gemini endpoints/models failed (last: {}). Falling back to structured local response.", lastGeminiDiagnostic);
         return generateMockAiResponse(systemPrompt, userPrompt);
     }
 
-    private String callNativeGeminiApi(
+    private record GeminiCallResult(int status, String text) {}
+
+    private GeminiCallResult callNativeGeminiApi(
+            String endpointTemplate,
             String modelName,
             String apiKey,
             String systemPrompt,
             String userPrompt,
             boolean jsonMode,
-            boolean disableThinking) {
+            boolean disableThinking,
+            int timeoutSeconds) {
         long start = System.currentTimeMillis();
+        String endpoint = String.format(endpointTemplate, modelName);
         try {
-            String endpoint = "https://generativelanguage.googleapis.com/v1beta/models/" + modelName + ":generateContent";
-
             Map<String, Object> generationConfig = new LinkedHashMap<>();
             generationConfig.put("temperature", 0.2);
             generationConfig.put("maxOutputTokens", 8192);
@@ -1478,18 +1542,20 @@ public class AiServiceImpl implements AiService {
 
             HttpRequest httpRequest = HttpRequest.newBuilder()
                     .uri(URI.create(endpoint))
-                    .timeout(Duration.ofSeconds(45))
+                    .timeout(Duration.ofSeconds(timeoutSeconds))
                     .header("Content-Type", "application/json")
                     .header("x-goog-api-key", apiKey)
                     .POST(HttpRequest.BodyPublishers.ofString(requestJson, StandardCharsets.UTF_8))
                     .build();
 
-            HttpResponse<String> response = geminiHttpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<String> response = geminiHttpClient.send(
+                    httpRequest, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             int status = response.statusCode();
             long elapsed = System.currentTimeMillis() - start;
 
             if (status >= 200 && status < 300) {
-                Map<String, Object> root = objectMapper.readValue(response.body(), new TypeReference<Map<String, Object>>() {});
+                Map<String, Object> root = objectMapper.readValue(
+                        response.body(), new TypeReference<Map<String, Object>>() {});
                 Object candidatesObj = root.get("candidates");
                 if (candidatesObj instanceof List<?> candidates && !candidates.isEmpty()) {
                     Object firstCandidate = candidates.get(0);
@@ -1506,31 +1572,39 @@ public class AiServiceImpl implements AiService {
                                 }
                                 String extracted = textOut.toString().trim();
                                 if (!extracted.isEmpty()) {
-                                    log.info("Native Gemini [{}] succeeded in {} ms (jsonMode={})", modelName, elapsed, jsonMode);
-                                    return extracted;
+                                    lastGeminiDiagnostic = String.format("OK [%s] in %d ms", modelName, elapsed);
+                                    log.info("Gemini [{} @ {}] succeeded in {} ms (jsonMode={})",
+                                            modelName, endpoint.contains("aiplatform") ? "VertexExpress" : "AIStudio", elapsed, jsonMode);
+                                    return new GeminiCallResult(status, extracted);
                                 }
                             }
                         }
                     }
                 }
-                log.warn("Native Gemini [{}] returned 200 but empty candidates in {} ms", modelName, elapsed);
-                return null;
+                lastGeminiDiagnostic = String.format("HTTP 200 empty candidates [%s] in %d ms", modelName, elapsed);
+                log.warn(lastGeminiDiagnostic);
+                return new GeminiCallResult(status, null);
             }
 
-            String errSnippet = response.body() != null && response.body().length() > 300
-                    ? response.body().substring(0, 300)
+            String errSnippet = response.body() != null && response.body().length() > 260
+                    ? response.body().substring(0, 260)
                     : response.body();
-            log.warn("Native Gemini [{}] HTTP {} in {} ms: {}", modelName, status, elapsed, errSnippet);
+            lastGeminiDiagnostic = String.format("HTTP %d [%s @ %s] (%d ms): %s",
+                    status, modelName, endpoint.contains("aiplatform") ? "VertexExpress" : "AIStudio", elapsed, errSnippet);
+            log.warn(lastGeminiDiagnostic);
 
-            // Self-heal: if this model does not support thinkingConfig, retry immediately without it
+            // Self-heal: if this model/endpoint does not support thinkingConfig, retry immediately without it
             if (status == 400 && disableThinking && errSnippet != null
-                    && (errSnippet.contains("thinkingConfig") || errSnippet.contains("thinkingBudget"))) {
-                return callNativeGeminiApi(modelName, apiKey, systemPrompt, userPrompt, jsonMode, false);
+                    && (errSnippet.contains("thinkingConfig") || errSnippet.contains("thinkingBudget") || errSnippet.contains("Unknown name"))) {
+                return callNativeGeminiApi(endpointTemplate, modelName, apiKey, systemPrompt, userPrompt, jsonMode, false, Math.max(10, timeoutSeconds - 5));
             }
-            return null;
+            return new GeminiCallResult(status, null);
         } catch (Exception e) {
-            log.error("Native Gemini [{}] call error after {} ms: {}", modelName, System.currentTimeMillis() - start, e.getMessage());
-            return null;
+            long elapsed = System.currentTimeMillis() - start;
+            lastGeminiDiagnostic = String.format("Exception [%s @ %s] after %d ms: %s",
+                    modelName, endpoint.contains("aiplatform") ? "VertexExpress" : "AIStudio", elapsed, e.getMessage());
+            log.error(lastGeminiDiagnostic);
+            return new GeminiCallResult(0, null);
         }
     }
 

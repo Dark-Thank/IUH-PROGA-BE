@@ -26,4 +26,6 @@ public interface AiService {
     void harvestKnowledge(KnowledgeHarvestRequest request);
 
     List<com.proga.ai_service.model.AiKnowledgeSample> getHarvestedSamples();
+
+    java.util.Map<String, Object> checkAiHealth();
 }
