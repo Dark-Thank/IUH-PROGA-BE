@@ -668,7 +668,7 @@ public class AiServiceImpl implements AiService {
                             CẢNH BÁO TỐI CAO VỀ BÀI TOÁN & QUY TRÌNH PHÂN RÃ CHI TIẾT:
                             1. QUY TẮC BẢO TOÀN TUYỆT ĐỐI TOÀN BỘ CÁC TASK TỪ BẢN KẾ HOẠCH DEMO ĐÃ DUYỆT:
                                - Người dùng vừa duyệt kế hoạch demo! Trong tin nhắn duyệt, người dùng đã gửi danh sách chi tiết các Sprint và toàn bộ từng Task cụ thể (`Task X.Y: [Tên task]`).
-                               - BẮT BUỘC giữ nguyên 100% các Sprint và TẤT CẢ các Task đã có trong bản demo đó!
+                               - BẮT BUỘC giữ nguyên 100%% các Sprint và TẤT CẢ các Task đã có trong bản demo đó!
                                - MỖI task trong bản demo BẮT BUỘC phải trở thành một task trong mảng `tasks` của JSON kết quả, giữ đúng tên task và Sprint tương ứng!
                                - TUYỆT ĐỐI KHÔNG ĐƯỢC TỰ Ý BỎ SÓT TASK NÀO ĐÃ CÓ TRONG BẢN DEMO! Bạn có thể bổ sung thêm các sub-task kỹ thuật nếu cần, nhưng các task gốc từ bản demo PHẢI XUẤT HIỆN ĐỦ trong kết quả.
                                - BẮT BUỘC phải có Sprint Kiểm Thử Hệ Thống (QA / Testing / Test Cases / UAT / Tích hợp) theo đúng quy trình phần mềm!
@@ -756,17 +756,16 @@ public class AiServiceImpl implements AiService {
                 List<Map<String, Object>> tasksRaw = (List<Map<String, Object>>) parsed.getOrDefault("tasks",
                         Collections.emptyList());
                 taskItems = tasksRaw.stream().map(t -> TaskDecompositionResponse.DecomposedTaskItem.builder()
-                        .sprint((String) t.getOrDefault("sprint", "Sprint 1"))
-                        .title((String) t.get("title"))
-                        .description((String) t.get("description"))
-                        .priority((String) t.getOrDefault("priority", "MEDIUM"))
-                        .estimatedDays(
-                                t.get("estimatedDays") != null ? ((Number) t.get("estimatedDays")).intValue() : 2)
-                        .bufferDays(t.get("bufferDays") != null ? ((Number) t.get("bufferDays")).intValue() : 0)
-                        .assignedRole((String) t.getOrDefault("assignedRole",
-                                (String) t.getOrDefault("recommendedRole", "Backend Developer")))
-                        .suggestedMemberName((String) t.get("suggestedMemberName"))
-                        .riskWarning((String) t.get("riskWarning"))
+                        .sprint(asSafeString(t.get("sprint"), "Sprint 1"))
+                        .title(asSafeString(t.get("title"), "Công việc mới"))
+                        .description(asSafeString(t.get("description"), ""))
+                        .priority(normalizePriority(t.get("priority")))
+                        .estimatedDays(parseSafeInt(t.get("estimatedDays"), 2, 1))
+                        .bufferDays(parseSafeInt(t.get("bufferDays"), 0, 0))
+                        .assignedRole(asSafeString(t.get("assignedRole"),
+                                asSafeString(t.get("recommendedRole"), "Backend Developer")))
+                        .suggestedMemberName(asNullableString(t.get("suggestedMemberName")))
+                        .riskWarning(asNullableString(t.get("riskWarning")))
                         .build()).collect(Collectors.toList());
             }
 
@@ -1622,16 +1621,18 @@ public class AiServiceImpl implements AiService {
                         + "3. Hạ tầng triển khai và ngân sách dự kiến?\n"
                         + "• Option A: Tối ưu chi phí bằng Cloud Free-Tier (Vercel + Azure/Docker)\n"
                         + "• Option B: Triển khai Server nội bộ / Docker Local";
-                return String.format("""
-                        {
-                          "isDataSufficient": false,
-                          "suggestedSpaceName": "Dự Án Phần Mềm PROGA",
-                          "summary": "%s",
-                          "sourceReference": "PMBOK 7th Edition Agile Standards",
-                          "sourceUrl": "https://scrumguides.org/scrum-guide.html",
-                          "tasks": []
-                        }
-                        """, fallbackClarification);
+                try {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("isDataSufficient", false);
+                    payload.put("suggestedSpaceName", "Dự Án Phần Mềm PROGA");
+                    payload.put("summary", fallbackClarification);
+                    payload.put("sourceReference", "PMBOK 7th Edition Agile Standards");
+                    payload.put("sourceUrl", "https://scrumguides.org/scrum-guide.html");
+                    payload.put("tasks", Collections.emptyList());
+                    return objectMapper.writeValueAsString(payload);
+                } catch (Exception ignored) {
+                    return "{\"isDataSufficient\":false,\"summary\":\"Vui lòng chọn Option A/B/C\",\"tasks\":[]}";
+                }
             }
 
             if (systemPrompt.contains("Bản Kế Hoạch Dự Án Sơ Bộ")) {
@@ -1658,16 +1659,18 @@ public class AiServiceImpl implements AiService {
                         + "  + Task: Đóng gói Docker, thiết lập CI/CD và bàn giao tài liệu\n\n"
                         + "**Xác Nhận Kế Hoạch**:\n"
                         + "Bạn có đồng ý với khung kế hoạch dự kiến này không? Bạn có thể bấm nút duyệt ngay bên dưới hoặc yêu cầu điều chỉnh thêm.";
-                return String.format("""
-                        {
-                          "isDataSufficient": false,
-                          "suggestedSpaceName": "Hệ thống Quản lý Dự án Phần mềm",
-                          "summary": "%s",
-                          "sourceReference": "Scrum Guide 2020 & IEEE Std 12207",
-                          "sourceUrl": "https://scrumguides.org/scrum-guide.html",
-                          "tasks": []
-                        }
-                        """, fallbackDemoPlan);
+                try {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("isDataSufficient", false);
+                    payload.put("suggestedSpaceName", "Hệ thống Quản lý Dự án Phần mềm");
+                    payload.put("summary", fallbackDemoPlan);
+                    payload.put("sourceReference", "Scrum Guide 2020 & IEEE Std 12207");
+                    payload.put("sourceUrl", "https://scrumguides.org/scrum-guide.html");
+                    payload.put("tasks", Collections.emptyList());
+                    return objectMapper.writeValueAsString(payload);
+                } catch (Exception ignored) {
+                    return "{\"isDataSufficient\":false,\"summary\":\"Bản Kế Hoạch Dự Án Sơ Bộ\",\"tasks\":[]}";
+                }
             }
 
             if (false) {
@@ -2001,6 +2004,37 @@ public class AiServiceImpl implements AiService {
     @Transactional(readOnly = true)
     public List<AiKnowledgeSample> getHarvestedSamples() {
         return knowledgeSampleRepository.findAllByOrderByCreatedAtDesc();
+    }
+
+    private String asSafeString(Object val, String defaultVal) {
+        if (val == null) return defaultVal;
+        String s = val.toString().trim();
+        return s.isEmpty() ? defaultVal : s;
+    }
+
+    private String asNullableString(Object val) {
+        if (val == null) return null;
+        String s = val.toString().trim();
+        return (s.isEmpty() || "null".equalsIgnoreCase(s)) ? null : s;
+    }
+
+    private String normalizePriority(Object val) {
+        if (val == null) return "MEDIUM";
+        String p = val.toString().trim().toUpperCase();
+        if (p.contains("URGENT")) return "URGENT";
+        if (p.contains("HIGH")) return "HIGH";
+        if (p.contains("LOW")) return "LOW";
+        return "MEDIUM";
+    }
+
+    private int parseSafeInt(Object val, int defaultVal, int minVal) {
+        if (val == null) return defaultVal;
+        try {
+            double d = (val instanceof Number n) ? n.doubleValue() : Double.parseDouble(val.toString().replaceAll("[^0-9.]", ""));
+            return Math.max(minVal, (int) Math.round(d));
+        } catch (Exception e) {
+            return defaultVal;
+        }
     }
 
     private String extractJson(String text) {
