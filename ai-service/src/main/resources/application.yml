@@ -21,21 +21,14 @@ spring:
     openai:
       base-url: https://generativelanguage.googleapis.com/v1beta/openai/
       api-key: ${GEMINI_API_KEY:demo_key}
+      max-retries: 0
+      timeout: 25s
       headers:
         x-goog-api-key: ${GEMINI_API_KEY:demo_key}
       chat:
         options:
           model: ${GEMINI_MODEL:gemini-3.6-flash}
           temperature: 0.2
-      embedding:
-        options:
-          model: text-embedding-004
-    vectorstore:
-      pgvector:
-        index-type: HNSW
-        distance-type: COSINE
-        dimensions: 768
-        initialize-schema: false
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/proga_ai_db}
     username: ${DB_USERNAME:postgres}

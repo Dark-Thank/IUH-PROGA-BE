@@ -97,4 +97,9 @@ public class AiController {
         List<com.proga.ai_service.model.AiKnowledgeSample> samples = aiService.getHarvestedSamples();
         return ResponseEntity.ok(ApiResponse.success(samples));
     }
+
+    @GetMapping("/health-check")
+    public ResponseEntity<ApiResponse<java.util.Map<String, Object>>> checkAiHealth() {
+        return ResponseEntity.ok(ApiResponse.success("AI Health Check", aiService.checkAiHealth()));
+    }
 }
