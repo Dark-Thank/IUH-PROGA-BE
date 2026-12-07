@@ -1,6 +1,11 @@
 server:
   port: 8083
 
+gemini:
+  api-key: ${GEMINI_API_KEY:}
+  model: ${GEMINI_MODEL:gemini-3.6-flash}
+  fallback-model: ${GEMINI_FALLBACK_MODEL:gemini-2.5-flash}
+
 spring:
   application:
     name: ai-service
@@ -15,21 +20,22 @@ spring:
   ai:
     openai:
       base-url: https://generativelanguage.googleapis.com/v1beta/openai/
-      api-key: ${GEMINI_API_KEY}
+      api-key: ${GEMINI_API_KEY:demo_key}
       headers:
-        x-goog-api-key: ${GEMINI_API_KEY}
+        x-goog-api-key: ${GEMINI_API_KEY:demo_key}
       chat:
         options:
-          model: gemini-3.6-flash
+          model: ${GEMINI_MODEL:gemini-3.6-flash}
+          temperature: 0.2
       embedding:
         options:
-          model: text-embedding-3-small
+          model: text-embedding-004
     vectorstore:
       pgvector:
         index-type: HNSW
         distance-type: COSINE
-        dimensions: 1536
-        initialize-schema: true
+        dimensions: 768
+        initialize-schema: false
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/proga_ai_db}
     username: ${DB_USERNAME:postgres}
@@ -38,10 +44,10 @@ spring:
   jpa:
     hibernate:
       ddl-auto: update
-    show-sql: true
+    show-sql: false
     properties:
       hibernate:
-        format_sql: true
+        format_sql: false
         dialect: org.hibernate.dialect.PostgreSQLDialect
 
 eureka:

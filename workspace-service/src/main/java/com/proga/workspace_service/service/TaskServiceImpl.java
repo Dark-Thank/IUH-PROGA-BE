@@ -23,8 +23,28 @@ public class TaskServiceImpl implements TaskService {
 
     private final TaskRepository taskRepository;
     private final com.proga.workspace_service.repository.SprintRepository sprintRepository;
+    private final com.proga.workspace_service.repository.WorkspaceLogRepository workspaceLogRepository;
+    private final com.proga.workspace_service.repository.SpaceRepository spaceRepository;
     private final SimpMessagingTemplate messagingTemplate;
     private final JdbcTemplate jdbcTemplate;
+    private final AppNotificationService appNotificationService;
+
+    private void recordLog(long spaceId, Long taskId, Long userId, String actionType, String oldValue, String newValue, String message) {
+        try {
+            com.proga.workspace_service.model.Space space = spaceRepository.findById(spaceId).orElse(null);
+            long workspaceId = space != null ? space.getWorkspaceId() : 1L;
+            workspaceLogRepository.save(com.proga.workspace_service.model.WorkspaceLog.builder()
+                    .workspaceId(workspaceId)
+                    .taskId(taskId)
+                    .userId(userId != null ? userId : 1L)
+                    .actionType(actionType)
+                    .oldValue(oldValue)
+                    .newValue(newValue)
+                    .logMessage(message)
+                    .build());
+        } catch (Exception ignored) {
+        }
+    }
 
     @PostConstruct
     public void ensureTaskStatusConstraintUpdated() {
@@ -57,6 +77,7 @@ public class TaskServiceImpl implements TaskService {
 
         Task saved = taskRepository.save(task);
         TaskResponse response = mapToResponse(saved);
+        recordLog(saved.getSpaceId(), saved.getId(), saved.getOwnerId(), "CREATE_TASK", null, null, "Đã tạo công việc: " + saved.getTitle());
         notifyWebsocket(saved.getSpaceId(), "CREATE", response);
         return response;
     }
@@ -70,7 +91,7 @@ public class TaskServiceImpl implements TaskService {
 
     @Override
     public List<TaskResponse> getTasksBySpace(long spaceId) {
-        return taskRepository.findBySpaceIdAndIsDeletedFalse(spaceId).stream()
+        return taskRepository.findBySpaceIdAndIsDeletedFalseOrderByIdAsc(spaceId).stream()
                 .map(this::mapToResponse)
                 .collect(Collectors.toList());
     }
@@ -94,10 +115,14 @@ public class TaskServiceImpl implements TaskService {
         Task task = taskRepository.findByIdAndIsDeletedFalse(id)
                 .orElseThrow(() -> new RuntimeException("Task not found with id: " + id));
 
+        Long oldOwnerId = task.getOwnerId();
+        TaskStatus oldStatus = task.getStatus();
+        TaskStatus newStatus = request.getStatus() != null ? normalizeStatus(request.getStatus()) : oldStatus;
+
         task.setTitle(request.getTitle());
         task.setSprintId(request.getSprintId());
         task.setDescription(request.getDescription());
-        if (request.getStatus() != null) task.setStatus(normalizeStatus(request.getStatus()));
+        if (request.getStatus() != null) task.setStatus(newStatus);
         if (request.getPriority() != null) task.setPriority(request.getPriority());
         if (request.getOwnerId() == null || request.getOwnerId() <= 0) {
             task.setOwnerId(null);
@@ -109,18 +134,63 @@ public class TaskServiceImpl implements TaskService {
 
         Task updated = taskRepository.save(task);
         TaskResponse response = mapToResponse(updated);
+        recordLog(updated.getSpaceId(), updated.getId(), updated.getOwnerId(), "UPDATE_TASK", null, null, "Đã cập nhật công việc: " + updated.getTitle());
         notifyWebsocket(updated.getSpaceId(), "UPDATE", response);
+
+        // Gửi thông báo phân công nếu có người phụ trách mới
+        if (updated.getOwnerId() != null && !updated.getOwnerId().equals(oldOwnerId)) {
+            appNotificationService.sendTaskAssigned(updated, null, null);
+        }
+
+        // Gửi thông báo chuyển trạng thái
+        if (newStatus == TaskStatus.DONE && oldStatus != TaskStatus.DONE) {
+            appNotificationService.sendTaskApproved(updated, null, null);
+        } else if ((oldStatus == TaskStatus.IN_REVIEW || oldStatus == TaskStatus.REVIEW) && newStatus == TaskStatus.IN_PROGRESS) {
+            appNotificationService.sendTaskRejected(updated, null, null, null);
+        } else if (newStatus == TaskStatus.IN_REVIEW && oldStatus != TaskStatus.IN_REVIEW && oldStatus != TaskStatus.REVIEW) {
+            appNotificationService.sendTaskSubmittedForReview(updated, updated.getOwnerId(), null);
+        }
+
         return response;
+    }
+
+    private String toVietnameseStatus(TaskStatus status) {
+        if (status == null) return "Cần làm";
+        switch (status) {
+            case TODO: return "Cần làm";
+            case IN_PROGRESS: return "Đang làm";
+            case IN_REVIEW:
+            case REVIEW: return "Chờ duyệt";
+            case DONE: return "Đã xong";
+            default: return status.name();
+        }
     }
 
     @Override
     public TaskResponse updateTaskStatus(long id, TaskStatus status) {
         Task task = taskRepository.findByIdAndIsDeletedFalse(id)
                 .orElseThrow(() -> new RuntimeException("Task not found with id: " + id));
-        task.setStatus(normalizeStatus(status));
+        TaskStatus oldStatus = task.getStatus();
+        TaskStatus newStatus = normalizeStatus(status);
+        task.setStatus(newStatus);
         Task updated = taskRepository.save(task);
         TaskResponse response = mapToResponse(updated);
+        String oldVn = toVietnameseStatus(oldStatus);
+        String newVn = toVietnameseStatus(updated.getStatus());
+        recordLog(updated.getSpaceId(), updated.getId(), updated.getOwnerId(), "STATUS_CHANGE", oldVn, newVn, "Chuyển trạng thái từ '" + oldVn + "' sang '" + newVn + "'");
         notifyWebsocket(updated.getSpaceId(), "UPDATE_STATUS", response);
+
+        // Thông báo nghiệm thu hoặc từ chối duyệt
+        if (newStatus == TaskStatus.DONE && oldStatus != TaskStatus.DONE) {
+            appNotificationService.sendTaskApproved(updated, null, null);
+        } else if ((oldStatus == TaskStatus.IN_REVIEW || oldStatus == TaskStatus.REVIEW) && newStatus == TaskStatus.IN_PROGRESS) {
+            appNotificationService.sendTaskRejected(updated, null, null, null);
+        } else if (newStatus == TaskStatus.IN_REVIEW && oldStatus != TaskStatus.IN_REVIEW && oldStatus != TaskStatus.REVIEW) {
+            appNotificationService.sendTaskSubmittedForReview(updated, updated.getOwnerId(), null);
+        } else if (oldStatus != newStatus) {
+            appNotificationService.sendTaskStatusChanged(updated, updated.getOwnerId(), null, oldVn, newVn);
+        }
+
         return response;
     }
 
@@ -133,6 +203,7 @@ public class TaskServiceImpl implements TaskService {
         task.setDeleted(true);
         task.setDeletedAt(java.time.LocalDateTime.now());
         Task saved = taskRepository.save(task);
+        recordLog(saved.getSpaceId(), saved.getId(), saved.getOwnerId(), "DELETE_TASK", null, null, "Đã chuyển công việc vào thùng rác: " + saved.getTitle());
 
         long spaceId = saved.getSpaceId();
         TaskResponse response = mapToResponse(saved);
@@ -213,6 +284,7 @@ public class TaskServiceImpl implements TaskService {
         task.setDeletedAt(null);
         Task saved = taskRepository.save(task);
         TaskResponse response = mapToResponse(saved);
+        recordLog(saved.getSpaceId(), saved.getId(), saved.getOwnerId(), "RESTORE_TASK", null, null, "Đã khôi phục công việc: " + saved.getTitle());
         notifyWebsocket(saved.getSpaceId(), "RESTORE", response);
         return response;
     }

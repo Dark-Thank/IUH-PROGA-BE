@@ -69,6 +69,14 @@ public class AiController {
         return ResponseEntity.ok(ApiResponse.success("PM progress and risk summary generated successfully", response));
     }
 
+    @RequestMapping(value = "/agents/synthesize-report/{spaceId}", method = {RequestMethod.GET, RequestMethod.POST})
+    public ResponseEntity<ApiResponse<SynthesizedReportResponse>> synthesizeWeeklyProgressReport(
+            @PathVariable long spaceId,
+            @RequestParam(required = false) Long sprintId) {
+        SynthesizedReportResponse response = aiService.synthesizeWeeklyProgressReport(spaceId, sprintId);
+        return ResponseEntity.ok(ApiResponse.success("Báo cáo tiến độ tuần được tổng hợp thành công bởi Information Synthesizer Agent", response));
+    }
+
     @PostMapping("/agents/tech-advisor")
     public ResponseEntity<ApiResponse<AiChatMessageResponse>> getTechnicalAdvice(
             @RequestParam long taskId,
