@@ -113,7 +113,9 @@ services:
       - DB_PASSWORD=${POSTGRES_PASSWORD:-123456}
       - EUREKA_SERVER_URL=${EUREKA_SERVER_URL:-http://eureka-server:8761/eureka/}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
-      - JAVA_TOOL_OPTIONS=-Xms128m -Xmx256m
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.6-flash}
+      - GEMINI_FALLBACK_MODEL=${GEMINI_FALLBACK_MODEL:-gemini-2.5-flash}
+      - JAVA_TOOL_OPTIONS=-Xms128m -Xmx512m
     depends_on:
       postgres:
         condition: service_healthy

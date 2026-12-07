@@ -84,8 +84,8 @@ public class DocumentParserService {
             log.warn("Vector Store ingestion warning: {}", e.getMessage());
         }
 
-        String previewText = cleanedText.length() > 3000
-                ? cleanedText.substring(0, 3000) + "...\n[Đã bóc tách thành công toàn bộ vào Vector Store]"
+        String previewText = cleanedText.length() > 6000
+                ? cleanedText.substring(0, 6000) + "...\n[Đã bóc tách nội dung trọng tâm tài liệu]"
                 : cleanedText;
 
         return DocumentParseResponse.builder()
