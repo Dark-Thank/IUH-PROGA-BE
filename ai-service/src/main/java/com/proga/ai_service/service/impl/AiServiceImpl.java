@@ -1621,16 +1621,18 @@ public class AiServiceImpl implements AiService {
                         + "3. Hạ tầng triển khai và ngân sách dự kiến?\n"
                         + "• Option A: Tối ưu chi phí bằng Cloud Free-Tier (Vercel + Azure/Docker)\n"
                         + "• Option B: Triển khai Server nội bộ / Docker Local";
-                return String.format("""
-                        {
-                          "isDataSufficient": false,
-                          "suggestedSpaceName": "Dự Án Phần Mềm PROGA",
-                          "summary": "%s",
-                          "sourceReference": "PMBOK 7th Edition Agile Standards",
-                          "sourceUrl": "https://scrumguides.org/scrum-guide.html",
-                          "tasks": []
-                        }
-                        """, fallbackClarification);
+                try {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("isDataSufficient", false);
+                    payload.put("suggestedSpaceName", "Dự Án Phần Mềm PROGA");
+                    payload.put("summary", fallbackClarification);
+                    payload.put("sourceReference", "PMBOK 7th Edition Agile Standards");
+                    payload.put("sourceUrl", "https://scrumguides.org/scrum-guide.html");
+                    payload.put("tasks", Collections.emptyList());
+                    return objectMapper.writeValueAsString(payload);
+                } catch (Exception ignored) {
+                    return "{\"isDataSufficient\":false,\"summary\":\"Vui lòng chọn Option A/B/C\",\"tasks\":[]}";
+                }
             }
 
             if (systemPrompt.contains("Bản Kế Hoạch Dự Án Sơ Bộ")) {
@@ -1657,16 +1659,18 @@ public class AiServiceImpl implements AiService {
                         + "  + Task: Đóng gói Docker, thiết lập CI/CD và bàn giao tài liệu\n\n"
                         + "**Xác Nhận Kế Hoạch**:\n"
                         + "Bạn có đồng ý với khung kế hoạch dự kiến này không? Bạn có thể bấm nút duyệt ngay bên dưới hoặc yêu cầu điều chỉnh thêm.";
-                return String.format("""
-                        {
-                          "isDataSufficient": false,
-                          "suggestedSpaceName": "Hệ thống Quản lý Dự án Phần mềm",
-                          "summary": "%s",
-                          "sourceReference": "Scrum Guide 2020 & IEEE Std 12207",
-                          "sourceUrl": "https://scrumguides.org/scrum-guide.html",
-                          "tasks": []
-                        }
-                        """, fallbackDemoPlan);
+                try {
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("isDataSufficient", false);
+                    payload.put("suggestedSpaceName", "Hệ thống Quản lý Dự án Phần mềm");
+                    payload.put("summary", fallbackDemoPlan);
+                    payload.put("sourceReference", "Scrum Guide 2020 & IEEE Std 12207");
+                    payload.put("sourceUrl", "https://scrumguides.org/scrum-guide.html");
+                    payload.put("tasks", Collections.emptyList());
+                    return objectMapper.writeValueAsString(payload);
+                } catch (Exception ignored) {
+                    return "{\"isDataSufficient\":false,\"summary\":\"Bản Kế Hoạch Dự Án Sơ Bộ\",\"tasks\":[]}";
+                }
             }
 
             if (false) {
