@@ -39,9 +39,7 @@ jobs:
 
       - name: Compile & package ${{ matrix.service }}
         working-directory: ./${{ matrix.service }}
-        run: |
-          chmod +x mvnw
-          ./mvnw -B clean package -DskipTests
+        run: mvn -B clean package -DskipTests
 
   cd-deploy-azure:
     name: Deploy Changed Services to Azure VM
@@ -98,6 +96,9 @@ jobs:
             git fetch origin "$DEPLOY_BRANCH"
             git checkout -f -B "$DEPLOY_BRANCH" "origin/$DEPLOY_BRANCH"
             NEW_SHA=$(git rev-parse HEAD)
+
+            # Dam bao quyen thuc thi va chuan LF cho mvnw truoc khi build Docker tren Linux
+            chmod +x */mvnw && sed -i 's/\r$//' */mvnw
 
             CHANGED_FILES=$(git diff --name-only "$PREV_SHA" "$NEW_SHA" || true)
             echo "Deploying branch: $DEPLOY_BRANCH"
