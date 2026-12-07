@@ -37,6 +37,11 @@ jobs:
           java-version: "21"
           cache: "maven"
 
+      - name: Run unit tests for ai-service
+        if: matrix.service == 'ai-service'
+        working-directory: ./ai-service
+        run: mvn -B test -Dtest=AiServiceStageFlowTest
+
       - name: Compile & package ${{ matrix.service }}
         working-directory: ./${{ matrix.service }}
         run: mvn -B clean package -DskipTests
