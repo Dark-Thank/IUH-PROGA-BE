@@ -109,6 +109,27 @@ class AiServiceStageFlowTest {
     }
 
     @Test
+    void stage2_DemoPlan_EvenWithKeywordDuyetInRequirements_MustNotSkipToCanvas() {
+        when(messageRepository.findByThreadIdOrderByCreatedAtAsc(100L)).thenReturn(List.of(
+                AiChatMessage.builder().senderType(SenderType.USER).messageContent("[NẠP TÀI LIỆU] Hệ thống quản lý dự án").build(),
+                AiChatMessage.builder().senderType(SenderType.ASSISTANT).messageContent("Chọn Option A/B/C").jsonPayload("[]").build()
+        ));
+
+        TaskDecompositionResponse resp = aiService.decomposeRequirements(
+                TaskDecompositionRequest.builder()
+                        .spaceId(1L)
+                        .threadId(100L)
+                        .existingSpaceMode(false)
+                        .requirementText("1. Option A: Scrum 1 tuần, có tính năng duyệt bài và tạo task tự động")
+                        .build()
+        );
+
+        assertNotNull(resp);
+        assertTrue(resp.getTasks().isEmpty(), "Stage 2 must NEVER skip to Canvas before a Demo Plan has been shown");
+        assertTrue(resp.getSummary().contains("Sprint 1"), "Stage 2 must still return Demo Plan");
+    }
+
+    @Test
     void stage3_ApproveDemoPlan_ShouldNotThrowFormatConversionException() {
         when(messageRepository.findByThreadIdOrderByCreatedAtAsc(100L)).thenReturn(List.of(
                 AiChatMessage.builder().senderType(SenderType.USER).messageContent("[NẠP TÀI LIỆU] Hệ thống quản lý dự án").build(),
@@ -122,13 +143,17 @@ class AiServiceStageFlowTest {
                         .spaceId(1L)
                         .threadId(100L)
                         .existingSpaceMode(false)
-                        .requirementText("Duyệt và chốt kế hoạch dự án: PROGA. BẮT BUỘC giữ nguyên 100% đúng 4 Sprint.")
+                        .requirementText("Duyệt và chốt kế hoạch dự án: PROGA\n"
+                                + "- Sprint 1 (7 ngày) [Phạm vi: Khởi tạo] -> GỒM ĐÚNG 2 TASK: Task 1.1: Thiết kế CSDL | Task 1.2: Xây dựng Auth JWT\n"
+                                + "- Sprint 2 (14 ngày) [Phạm vi: Nghiệp vụ] -> GỒM ĐÚNG 1 TASK: Task 2.1: Xây dựng bảng Kanban")
                         .build()
         );
 
         assertNotNull(resp);
         assertFalse(resp.getTasks().isEmpty(), "Stage 3 must generate WBS tasks after approval");
         assertTrue(resp.getTasks().stream().allMatch(t -> t.getEstimatedDays() >= 1), "Estimated days must be >= 1");
+        assertTrue(resp.getTasks().stream().noneMatch(t -> t.getSprint().contains("ngày)")),
+                "Sprint names must NEVER contain '(7 ngày)' or '(14 ngày)'");
     }
 
     @Test
