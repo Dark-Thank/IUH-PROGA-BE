@@ -3,8 +3,8 @@ server:
 
 gemini:
   api-key: ${GEMINI_API_KEY:}
-  model: ${GEMINI_MODEL:gemini-3.6-flash}
-  fallback-model: ${GEMINI_FALLBACK_MODEL:gemini-2.5-flash}
+  model: ${GEMINI_MODEL:gemini-2.5-flash}
+  fallback-model: ${GEMINI_FALLBACK_MODEL:gemini-2.5-flash-lite}
 
 spring:
   application:
@@ -27,7 +27,7 @@ spring:
         x-goog-api-key: ${GEMINI_API_KEY:demo_key}
       chat:
         options:
-          model: ${GEMINI_MODEL:gemini-3.6-flash}
+          model: ${GEMINI_MODEL:gemini-2.5-flash}
           temperature: 0.2
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/proga_ai_db}
