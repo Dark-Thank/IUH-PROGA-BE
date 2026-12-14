@@ -59,15 +59,15 @@ public class AiServiceImpl implements AiService {
     @Value("${gemini.api-key:}")
     private String geminiApiKey;
 
-    @Value("${gemini.model:gemini-2.5-flash}")
+    @Value("${gemini.model:gemini-3.6-flash}")
     private String geminiModel;
 
-    @Value("${gemini.fallback-model:gemini-2.5-flash-lite}")
+    @Value("${gemini.fallback-model:gemini-2.5-flash}")
     private String geminiFallbackModel;
 
     private final HttpClient geminiHttpClient = HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_1_1)
-            .connectTimeout(Duration.ofSeconds(6))
+            .connectTimeout(Duration.ofSeconds(8))
             .build();
 
     private static final String AI_STUDIO_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent";
@@ -75,8 +75,6 @@ public class AiServiceImpl implements AiService {
 
     private volatile String cachedEndpointTemplate = null;
     private volatile String cachedModelName = null;
-    private volatile String cachedFastEndpointTemplate = null;
-    private volatile String cachedFastModelName = null;
     private volatile String lastGeminiDiagnostic = "Chưa gọi AI lần nào";
 
     private record CachedValue<T>(String fingerprint, T value, Instant expiresAt) {}
@@ -345,13 +343,31 @@ public class AiServiceImpl implements AiService {
                 || reqTextLower.contains("báo cáo đồ án")
                 || reqTextLower.contains("khóa luận tốt nghiệp");
 
+        boolean hasShownDemoPlan = existingMsgs.stream()
+                .filter(m -> m.getSenderType() == SenderType.ASSISTANT && m.getMessageContent() != null)
+                .anyMatch(m -> m.getMessageContent().contains("Lộ Trình Các Sprints Dự Kiến")
+                        || m.getMessageContent().contains("Xác Nhận Kế Hoạch")
+                        || m.getMessageContent().contains("Bản Kế Hoạch Dự Án Sơ Bộ")
+                        || m.getMessageContent().contains("+ Task:"));
+
+        String trimmedReqLower = reqTextLower.trim();
         boolean isExplicitFinalize = !isDocumentUpload && (
-                reqTextLower.contains("chốt task") || reqTextLower.contains("tạo task")
-                || reqTextLower.contains("phân rã ngay") || reqTextLower.contains("bóc tách ngay")
-                || reqTextLower.contains("khởi tạo ngay") || reqTextLower.contains("chốt kế hoạch")
-                || reqTextLower.contains("duyệt kế hoạch") || reqTextLower.contains("thống nhất")
-                || reqTextLower.contains("ok kế hoạch") || reqTextLower.contains("duyệt")
-                || reqTextLower.contains("chốt"));
+                reqTextLower.contains("duyệt và chốt kế hoạch")
+                || reqTextLower.contains("duyệt kế hoạch")
+                || reqTextLower.contains("chốt kế hoạch")
+                || reqTextLower.contains("đồng ý kế hoạch")
+                || reqTextLower.contains("ok kế hoạch")
+                || reqTextLower.contains("xác nhận kế hoạch")
+                || reqTextLower.contains("bắt đầu phân rã")
+                || reqTextLower.contains("phân rã bảng task")
+                || reqTextLower.contains("phân rã ngay")
+                || reqTextLower.contains("bóc tách ngay")
+                || reqTextLower.contains("khởi tạo ngay")
+                || reqTextLower.contains("chốt task")
+                || trimmedReqLower.equals("duyệt")
+                || trimmedReqLower.equals("chốt")
+                || trimmedReqLower.equals("đồng ý")
+                || trimmedReqLower.equals("thống nhất"));
 
         // Save User Prompt into Thread
         messageRepository.save(AiChatMessage.builder()
@@ -391,8 +407,15 @@ public class AiServiceImpl implements AiService {
                 || request.getRequirementText().contains("[NGỮ CẢNH DỰ ÁN ĐANG DIỄN RA:")
                 || request.getRequirementText().contains("[BÁO CÁO PHÂN TÍCH HIỆN TRẠNG DỰ ÁN DÀNH CHO AI AGENT]");
 
-        boolean isClarificationStage = !isExistingSpaceDecompose && !hasExistingDecomposedTasks && (userTurnCount == 1 || isDocumentUpload);
-        boolean isDemoPlanStage = !isExistingSpaceDecompose && !hasExistingDecomposedTasks && !isClarificationStage && !isExplicitFinalize;
+        // STRICT 3-STAGE STATE MACHINE FOR NEW SPACE:
+        // Stage 1 (Turn 1 / doc upload) -> ALWAYS Clarification (tasks = [])
+        // Stage 2 (before Demo Plan shown OR before explicit approval) -> ALWAYS Demo Plan (tasks = [])
+        // Stage 3 -> ONLY when Demo Plan has been shown AND user explicitly approves!
+        boolean isClarificationStage = !isExistingSpaceDecompose && !hasExistingDecomposedTasks
+                && (userTurnCount == 1 || isDocumentUpload);
+        boolean isDemoPlanStage = !isExistingSpaceDecompose && !hasExistingDecomposedTasks
+                && !isClarificationStage
+                && (!hasShownDemoPlan || !isExplicitFinalize);
         boolean isTaskModificationStage = hasExistingDecomposedTasks;
 
         // Only query PgVector on Stage 3 (Full WBS generation) to keep Turn 1 & Turn 2 ultra-fast
@@ -709,7 +732,7 @@ public class AiServiceImpl implements AiService {
                               "sourceUrl": "%s",
                               "tasks": [
                                 {
-                                  "sprint": "Sprint 1: CSDL Schema & Auth Microservices",
+                                "sprint": "Sprint 1: CSDL Schema & Auth Microservices (KHÔNG ghi số ngày như (7 ngày) vào tên Sprint)",
                                   "title": "Tên task ngắn gọn rõ ràng",
                                   "description": "Mô tả công việc chi tiết",
                                   "priority": "HIGH / MEDIUM / LOW / URGENT",
@@ -726,7 +749,9 @@ public class AiServiceImpl implements AiService {
         }
 
         String userPrompt = historyBuilder.toString();
-        String rawResponse = callAiModelJson(systemPrompt, userPrompt);
+        String rawResponse = (isClarificationStage || isDemoPlanStage)
+                ? callAiModelJsonFast(systemPrompt, userPrompt, 2800)
+                : callAiModelJson(systemPrompt, userPrompt);
 
         TaskDecompositionResponse responseObj;
         String jsonPayloadStr;
@@ -737,9 +762,9 @@ public class AiServiceImpl implements AiService {
             Map<String, Object> parsed = objectMapper.readValue(cleanedJson, new TypeReference<Map<String, Object>>() {
             });
 
-            String summary = (String) parsed.getOrDefault("summary", "Đã phân rã yêu cầu thành công");
+            String summary = asSafeString(parsed.get("summary"), "");
             Boolean isDataSufficient = (Boolean) parsed.getOrDefault("isDataSufficient", true);
-            if (isExplicitFinalize) {
+            if (isExplicitFinalize && hasShownDemoPlan) {
                 isDataSufficient = true;
             }
             if (isClarificationStage || isDemoPlanStage) {
@@ -757,16 +782,27 @@ public class AiServiceImpl implements AiService {
                     : (String) parsed.getOrDefault("sourceUrl", ragSourceUrl);
             List<TaskDecompositionResponse.DecomposedTaskItem> taskItems;
 
-            String suggestedSpaceName = (String) parsed.get("suggestedSpaceName");
+            String suggestedSpaceName = asNullableString(parsed.get("suggestedSpaceName"));
 
-            if (!isDataSufficient) {
-                // CLARIFICATION OR DEMO PLAN STAGE: Strictly return empty tasks array!
+            if (isClarificationStage) {
+                // STAGE 1: Strictly return empty tasks & guarantee interactive Option A/B/C
+                taskItems = Collections.emptyList();
+                if (summary.isBlank() || !summary.contains("Option A")) {
+                    summary = buildStage1ClarificationFallback(request.getRequirementText());
+                }
+            } else if (isDemoPlanStage) {
+                // STAGE 2: Strictly return empty tasks & guarantee structured Demo Plan with + Task: items
+                taskItems = Collections.emptyList();
+                if (summary.isBlank() || (!summary.contains("Sprint 1") && !summary.contains("+ Task:"))) {
+                    summary = buildStage2DemoPlanFallback(suggestedSpaceName, matchedRagSample);
+                }
+            } else if (!isDataSufficient) {
                 taskItems = Collections.emptyList();
             } else {
                 List<Map<String, Object>> tasksRaw = (List<Map<String, Object>>) parsed.getOrDefault("tasks",
                         Collections.emptyList());
                 taskItems = tasksRaw.stream().map(t -> TaskDecompositionResponse.DecomposedTaskItem.builder()
-                        .sprint(asSafeString(t.get("sprint"), "Sprint 1"))
+                        .sprint(normalizeSprintName(asSafeString(t.get("sprint"), "Sprint 1")))
                         .title(asSafeString(t.get("title"), "Công việc mới"))
                         .description(asSafeString(t.get("description"), ""))
                         .priority(normalizePriority(t.get("priority")))
@@ -777,6 +813,15 @@ public class AiServiceImpl implements AiService {
                         .suggestedMemberName(asNullableString(t.get("suggestedMemberName")))
                         .riskWarning(asNullableString(t.get("riskWarning")))
                         .build()).collect(Collectors.toList());
+
+                // Stage 3 safety net: if AI returned empty tasks after user explicitly approved Demo Plan,
+                // reconstruct exact WBS tasks directly from the approved Demo Plan message!
+                if (taskItems.isEmpty()) {
+                    taskItems = buildTasksFromApprovedDemoMessage(request.getRequirementText());
+                }
+                if (summary.isBlank()) {
+                    summary = "Đã phân rã chi tiết danh sách công việc WBS theo đúng kế hoạch Sprint đã duyệt.";
+                }
             }
 
             List<TaskDecompositionResponse.RagCitationItem> citationItems = List.of(
@@ -785,7 +830,7 @@ public class AiServiceImpl implements AiService {
                             .title("IEEE Std 12207-2017: Systems and Software Lifecycle Processes")
                             .sourceUrl("https://standards.ieee.org/ieee/12207/6182/")
                             .snippet(
-                                    "Quy định chuẩn hóa các giai đoạn vòng đời phát triển phần mềm (Software Lifecycle Processes) từ phân tích yêu cầu, kiến trúc DB đến kiểm thử.")
+                                    "Quy định chuẩn hóa các giai đoạn vòng đời phát triển phần mềm từ phân tích yêu cầu, kiến trúc DB đến kiểm thử.")
                             .priorityLevel("RẤT CAO")
                             .build(),
                     TaskDecompositionResponse.RagCitationItem.builder()
@@ -793,7 +838,7 @@ public class AiServiceImpl implements AiService {
                             .title("The Scrum Guide (2020 edition) - Official Scrum Framework")
                             .sourceUrl("https://scrumguides.org/scrum-guide.html")
                             .snippet(
-                                    "Quy chuẩn bóc tách Sprint 1-2 tuần, quản lý Product Backlog, phân công vai trò (PO/Dev/QA) và ước tính nỗ lực công việc.")
+                                    "Quy chuẩn bóc tách Sprint 1-2 tuần, quản lý Product Backlog, phân công vai trò và ước tính nỗ lực công việc.")
                             .priorityLevel("RẤT CAO")
                             .build(),
                     TaskDecompositionResponse.RagCitationItem.builder()
@@ -809,7 +854,7 @@ public class AiServiceImpl implements AiService {
                             .title("Public Enterprise Jira Project Trackers & PM Excel Templates")
                             .sourceUrl("https://www.atlassian.com/agile/project-management/work-breakdown-structure")
                             .snippet(
-                                    "Mẫu ước tính thời gian (Estimate Benchmark 1-3 ngày/task), thời gian dự phòng rủi ro (bufferDays) và phân bổ nhân lực vừa sức.")
+                                    "Mẫu ước tính thời gian (1-3 ngày/task), thời gian dự phòng rủi ro và phân bổ nhân lực vừa sức.")
                             .priorityLevel("CAO")
                             .build());
 
@@ -827,40 +872,8 @@ public class AiServiceImpl implements AiService {
             jsonPayloadStr = objectMapper.writeValueAsString(taskItems);
 
         } catch (Exception e) {
-            log.error("Error parsing AI JSON response, generating RAG fallback structure: {}", e.getMessage());
-
-            // Rich RAG Fallback Response using matched sample
-            List<TaskDecompositionResponse.DecomposedTaskItem> fallbackItems = new ArrayList<>();
-            String fallbackSummary = "Đã phân rã bài toán dựa trên kho tri thức RAG";
-
-            if (matchedRagSample != null && matchedRagSample.containsKey("tasks")) {
-                fallbackSummary = (String) matchedRagSample.getOrDefault("summary", fallbackSummary);
-                List<Map<String, Object>> sampleTasks = (List<Map<String, Object>>) matchedRagSample.get("tasks");
-                for (Map<String, Object> st : sampleTasks) {
-                    fallbackItems.add(TaskDecompositionResponse.DecomposedTaskItem.builder()
-                            .sprint((String) st.getOrDefault("sprint", "Sprint 1"))
-                            .title((String) st.get("title"))
-                            .description((String) st.get("description"))
-                            .priority((String) st.getOrDefault("priority", "HIGH"))
-                            .estimatedDays(
-                                    st.get("estimatedDays") != null ? ((Number) st.get("estimatedDays")).intValue() : 2)
-                            .bufferDays(st.get("bufferDays") != null ? ((Number) st.get("bufferDays")).intValue() : 0)
-                            .assignedRole((String) st.getOrDefault("assignedRole", "Backend Developer"))
-                            .riskWarning((String) st.get("riskWarning"))
-                            .build());
-                }
-            } else {
-                fallbackItems.add(TaskDecompositionResponse.DecomposedTaskItem.builder()
-                        .sprint("Sprint 1")
-                        .title("Phân tích & Thiết kế Schema Cơ sở dữ liệu")
-                        .description("Tạo sơ đồ ERD và DDL cho các bảng trong hệ thống")
-                        .priority("URGENT")
-                        .estimatedDays(3)
-                        .bufferDays(1)
-                        .assignedRole("Database Architect")
-                        .riskWarning("Cần kiểm tra kỹ ràng buộc để tránh lỗi về sau")
-                        .build());
-            }
+            log.error("Error parsing AI JSON response (stage1={}, stage2={}, stage4={}): {}",
+                    isClarificationStage, isDemoPlanStage, isTaskModificationStage, e.getMessage());
 
             List<TaskDecompositionResponse.RagCitationItem> fallbackCitations = List.of(
                     TaskDecompositionResponse.RagCitationItem.builder()
@@ -878,19 +891,119 @@ public class AiServiceImpl implements AiService {
                             .priorityLevel("RẤT CAO")
                             .build());
 
-            responseObj = TaskDecompositionResponse.builder()
-                    .threadId(thread.getId())
-                    .summary(fallbackSummary)
-                    .sourceReference(ragSourceRef)
-                    .sourceUrl(ragSourceUrl)
-                    .citations(fallbackCitations)
-                    .tasks(fallbackItems)
-                    .build();
-
-            try {
-                jsonPayloadStr = objectMapper.writeValueAsString(fallbackItems);
-            } catch (Exception ignored) {
+            // STRICT STAGE-AWARE FALLBACK: NEVER jump straight to Canvas during Stage 1 or Stage 2!
+            if (isClarificationStage) {
+                responseObj = TaskDecompositionResponse.builder()
+                        .threadId(thread.getId())
+                        .suggestedSpaceName("Dự Án Phần Mềm PROGA")
+                        .summary(buildStage1ClarificationFallback(request.getRequirementText()))
+                        .sourceReference(ragSourceRef)
+                        .sourceUrl(ragSourceUrl)
+                        .sourceUrls(allCitationUrls)
+                        .citations(fallbackCitations)
+                        .tasks(Collections.emptyList())
+                        .build();
                 jsonPayloadStr = "[]";
+            } else if (isDemoPlanStage) {
+                responseObj = TaskDecompositionResponse.builder()
+                        .threadId(thread.getId())
+                        .suggestedSpaceName(matchedRagSample != null
+                                ? asNullableString(matchedRagSample.get("title"))
+                                : "Dự Án Phần Mềm PROGA")
+                        .summary(buildStage2DemoPlanFallback(null, matchedRagSample))
+                        .sourceReference(ragSourceRef)
+                        .sourceUrl(ragSourceUrl)
+                        .sourceUrls(allCitationUrls)
+                        .citations(fallbackCitations)
+                        .tasks(Collections.emptyList())
+                        .build();
+                jsonPayloadStr = "[]";
+            } else if (isTaskModificationStage) {
+                // Preserve existing Canvas tasks instead of overwriting with unrelated RAG sample
+                List<TaskDecompositionResponse.DecomposedTaskItem> preserved = new ArrayList<>();
+                try {
+                    List<Map<String, Object>> prevRaw = objectMapper.readValue(
+                            lastAssistantTaskJson, new TypeReference<List<Map<String, Object>>>() {});
+                    for (Map<String, Object> st : prevRaw) {
+                        preserved.add(TaskDecompositionResponse.DecomposedTaskItem.builder()
+                                .sprint(normalizeSprintName(asSafeString(st.get("sprint"), "Sprint 1")))
+                                .title(asSafeString(st.get("title"), "Công việc"))
+                                .description(asSafeString(st.get("description"), ""))
+                                .priority(normalizePriority(st.get("priority")))
+                                .estimatedDays(parseSafeInt(st.get("estimatedDays"), 2, 1))
+                                .bufferDays(parseSafeInt(st.get("bufferDays"), 0, 0))
+                                .assignedRole(asSafeString(st.get("assignedRole"), "Backend Developer"))
+                                .suggestedMemberName(asNullableString(st.get("suggestedMemberName")))
+                                .riskWarning(asNullableString(st.get("riskWarning")))
+                                .build());
+                    }
+                } catch (Exception ignored) {}
+
+                responseObj = TaskDecompositionResponse.builder()
+                        .threadId(thread.getId())
+                        .summary("Hệ thống tạm giữ nguyên danh sách công việc hiện tại trên bảng Preview do AI phản hồi chậm. Bạn có thể gửi lại yêu cầu chỉnh sửa.")
+                        .sourceReference(ragSourceRef)
+                        .sourceUrl(ragSourceUrl)
+                        .sourceUrls(allCitationUrls)
+                        .citations(fallbackCitations)
+                        .tasks(preserved)
+                        .build();
+                try {
+                    jsonPayloadStr = objectMapper.writeValueAsString(preserved);
+                } catch (Exception ignored) {
+                    jsonPayloadStr = "[]";
+                }
+            } else {
+                // STAGE 3 FALLBACK: First reconstruct EXACT Sprints & Tasks from user's approved Demo Plan!
+                List<TaskDecompositionResponse.DecomposedTaskItem> fallbackItems =
+                        buildTasksFromApprovedDemoMessage(request.getRequirementText());
+                String fallbackSummary = "Đã phân rã chi tiết toàn bộ danh sách công việc WBS theo đúng các Sprint và đầu việc bạn đã phê duyệt.";
+
+                if (fallbackItems.isEmpty() && matchedRagSample != null && matchedRagSample.containsKey("tasks")) {
+                    fallbackSummary = (String) matchedRagSample.getOrDefault("summary",
+                            "Đã phân rã bài toán dựa trên kho tri thức chuẩn Agile Scrum.");
+                    List<Map<String, Object>> sampleTasks = (List<Map<String, Object>>) matchedRagSample.get("tasks");
+                    for (Map<String, Object> st : sampleTasks) {
+                        fallbackItems.add(TaskDecompositionResponse.DecomposedTaskItem.builder()
+                                .sprint(normalizeSprintName((String) st.getOrDefault("sprint", "Sprint 1")))
+                                .title((String) st.get("title"))
+                                .description((String) st.get("description"))
+                                .priority(normalizePriority(st.get("priority")))
+                                .estimatedDays(parseSafeInt(st.get("estimatedDays"), 2, 1))
+                                .bufferDays(parseSafeInt(st.get("bufferDays"), 0, 0))
+                                .assignedRole((String) st.getOrDefault("assignedRole", "Backend Developer"))
+                                .riskWarning((String) st.get("riskWarning"))
+                                .build());
+                    }
+                }
+                if (fallbackItems.isEmpty()) {
+                    fallbackItems.add(TaskDecompositionResponse.DecomposedTaskItem.builder()
+                            .sprint("Sprint 1: Khởi tạo & Thiết kế")
+                            .title("Phân tích & Thiết kế Schema Cơ sở dữ liệu")
+                            .description("Tạo sơ đồ ERD và DDL cho các bảng trong hệ thống")
+                            .priority("URGENT")
+                            .estimatedDays(2)
+                            .bufferDays(1)
+                            .assignedRole("Backend Developer")
+                            .riskWarning("Cần kiểm tra kỹ ràng buộc khóa ngoại theo chuẩn thiết kế CSDL")
+                            .build());
+                }
+
+                responseObj = TaskDecompositionResponse.builder()
+                        .threadId(thread.getId())
+                        .summary(fallbackSummary)
+                        .sourceReference(ragSourceRef)
+                        .sourceUrl(ragSourceUrl)
+                        .sourceUrls(allCitationUrls)
+                        .citations(fallbackCitations)
+                        .tasks(fallbackItems)
+                        .build();
+
+                try {
+                    jsonPayloadStr = objectMapper.writeValueAsString(fallbackItems);
+                } catch (Exception ignored) {
+                    jsonPayloadStr = "[]";
+                }
             }
         }
 
@@ -1883,15 +1996,15 @@ public class AiServiceImpl implements AiService {
 
 
     private String callAiModel(String systemPrompt, String userPrompt) {
-        return invokeGemini(systemPrompt, userPrompt, false, 3072, false);
+        return invokeGemini(systemPrompt, userPrompt, false, 8192);
     }
 
     private String callAiModelJson(String systemPrompt, String userPrompt) {
-        return invokeGemini(systemPrompt, userPrompt, true, 4096, false);
+        return invokeGemini(systemPrompt, userPrompt, true, 8192);
     }
 
     private String callAiModelJsonFast(String systemPrompt, String userPrompt, int maxOutputTokens) {
-        return invokeGemini(systemPrompt, userPrompt, true, maxOutputTokens, true);
+        return invokeGemini(systemPrompt, userPrompt, true, maxOutputTokens);
     }
 
     @Override
@@ -1908,19 +2021,18 @@ public class AiServiceImpl implements AiService {
                 "Return valid JSON: {\"status\": \"OK\"}",
                 "ping",
                 true,
-                128,
-                true
+                256
         );
         boolean isLive = reply != null && reply.contains("OK");
         result.put("liveGeminiConnected", isLive);
-        result.put("activeEndpoint", cachedFastEndpointTemplate != null ? cachedFastEndpointTemplate : cachedEndpointTemplate);
-        result.put("activeModel", cachedFastModelName != null ? cachedFastModelName : cachedModelName);
+        result.put("activeEndpoint", cachedEndpointTemplate);
+        result.put("activeModel", cachedModelName);
         result.put("latencyMs", System.currentTimeMillis() - t0);
         result.put("lastDiagnostic", lastGeminiDiagnostic);
         return result;
     }
 
-    private String invokeGemini(String systemPrompt, String userPrompt, boolean jsonMode, int maxOutputTokens, boolean preferFastModel) {
+    private String invokeGemini(String systemPrompt, String userPrompt, boolean jsonMode, int maxOutputTokens) {
         String apiKey = geminiApiKey != null ? geminiApiKey.trim() : "";
         boolean hasValidKey = !apiKey.isEmpty() && !apiKey.startsWith("your_") && !apiKey.equals("demo_key");
 
@@ -1931,49 +2043,33 @@ public class AiServiceImpl implements AiService {
         }
 
         long totalStart = System.currentTimeMillis();
-        long hardDeadlineMs = preferFastModel ? 20_000L : 35_000L;
-        int perCallTimeoutSec = preferFastModel ? 14 : 22;
+        long hardDeadlineMs = 38_000L; // Never hang past 38s (well below Axios 120s & Gateway 120s)
 
         // FAST PATH: Immediately use cached winning (endpoint, model) pair with ZERO probing
-        String activeCachedEndpoint = preferFastModel ? cachedFastEndpointTemplate : cachedEndpointTemplate;
-        String activeCachedModel = preferFastModel ? cachedFastModelName : cachedModelName;
-        if (activeCachedEndpoint != null && activeCachedModel != null) {
+        if (cachedEndpointTemplate != null && cachedModelName != null) {
             GeminiCallResult fastRes = callNativeGeminiApi(
-                    activeCachedEndpoint, activeCachedModel, apiKey, systemPrompt, userPrompt,
-                    jsonMode, true, maxOutputTokens, perCallTimeoutSec);
+                    cachedEndpointTemplate, cachedModelName, apiKey, systemPrompt, userPrompt,
+                    jsonMode, true, maxOutputTokens, 25);
             if (fastRes.text != null && !fastRes.text.isBlank()) {
                 return fastRes.text;
             }
             if (fastRes.status == 401 || fastRes.status == 403 || fastRes.status == 404) {
-                if (preferFastModel) {
-                    cachedFastEndpointTemplate = null;
-                    cachedFastModelName = null;
-                } else {
-                    cachedEndpointTemplate = null;
-                    cachedModelName = null;
-                }
+                cachedEndpointTemplate = null;
+                cachedModelName = null;
             }
         }
 
-        // Smart endpoint priority: AQ. keys are Vertex AI Express Mode; AIza keys are Google AI Studio
-        List<String> endpointsToTry = apiKey.startsWith("AQ.")
-                ? List.of(VERTEX_EXPRESS_ENDPOINT, AI_STUDIO_ENDPOINT)
-                : List.of(AI_STUDIO_ENDPOINT, VERTEX_EXPRESS_ENDPOINT);
-
-        List<String> candidates = preferFastModel
-                ? List.of("gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash",
-                        geminiFallbackModel != null ? geminiFallbackModel.trim() : "",
-                        geminiModel != null ? geminiModel.trim() : "")
-                : List.of(geminiModel != null ? geminiModel.trim() : "",
-                        "gemini-2.5-flash",
-                        geminiFallbackModel != null ? geminiFallbackModel.trim() : "",
-                        "gemini-2.5-flash-lite",
-                        "gemini-2.0-flash");
+        List<String> endpointsToTry = List.of(AI_STUDIO_ENDPOINT, VERTEX_EXPRESS_ENDPOINT);
 
         List<String> modelsToTry = new ArrayList<>();
-        for (String candidate : candidates) {
-            // Skip invalid/non-existent model names proactively to avoid 404 round-trips
-            if (!candidate.isEmpty() && !candidate.equalsIgnoreCase("gemini-3.6-flash") && !modelsToTry.contains(candidate)) {
+        for (String candidate : List.of(
+                geminiModel != null ? geminiModel.trim() : "",
+                geminiFallbackModel != null ? geminiFallbackModel.trim() : "",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.0-flash"
+        )) {
+            if (!candidate.isEmpty() && !modelsToTry.contains(candidate)) {
                 modelsToTry.add(candidate);
             }
         }
@@ -1982,24 +2078,19 @@ public class AiServiceImpl implements AiService {
             for (String modelName : modelsToTry) {
                 long elapsed = System.currentTimeMillis() - totalStart;
                 if (elapsed >= hardDeadlineMs) {
-                    lastGeminiDiagnostic = "Vượt quá giới hạn thời gian khi gọi Gemini (" + (hardDeadlineMs / 1000) + "s).";
+                    lastGeminiDiagnostic = "Vượt quá giới hạn thời gian 38s khi gọi Gemini.";
                     log.warn(lastGeminiDiagnostic);
                     return generateMockAiResponse(systemPrompt, userPrompt);
                 }
 
-                int remainingSec = (int) Math.max(6, Math.min(perCallTimeoutSec, (hardDeadlineMs - elapsed) / 1000));
+                int remainingSec = (int) Math.max(8, Math.min(25, (hardDeadlineMs - elapsed) / 1000));
                 GeminiCallResult res = callNativeGeminiApi(
                         endpointTemplate, modelName, apiKey, systemPrompt, userPrompt,
                         jsonMode, true, maxOutputTokens, remainingSec);
 
                 if (res.text != null && !res.text.isBlank()) {
-                    if (preferFastModel) {
-                        cachedFastEndpointTemplate = endpointTemplate;
-                        cachedFastModelName = modelName;
-                    } else {
-                        cachedEndpointTemplate = endpointTemplate;
-                        cachedModelName = modelName;
-                    }
+                    cachedEndpointTemplate = endpointTemplate;
+                    cachedModelName = modelName;
                     return res.text;
                 }
 
@@ -2032,7 +2123,7 @@ public class AiServiceImpl implements AiService {
         try {
             Map<String, Object> generationConfig = new LinkedHashMap<>();
             generationConfig.put("temperature", 0.2);
-            generationConfig.put("maxOutputTokens", maxOutputTokens > 0 ? maxOutputTokens : 3072);
+            generationConfig.put("maxOutputTokens", maxOutputTokens > 0 ? maxOutputTokens : 8192);
             if (jsonMode) {
                 generationConfig.put("responseMimeType", "application/json");
             }
@@ -2545,15 +2636,201 @@ public class AiServiceImpl implements AiService {
         }
     }
 
+    private String normalizeSprintName(String rawSprint) {
+        if (rawSprint == null || rawSprint.isBlank()) return "Sprint 1";
+        // Strip parenthesized duration tokens like "(7 ngày)", "(14 ngày)", "(Tuần 1 - 7 ngày)", "(2 tuần)", "(1w)"
+        String cleaned = rawSprint
+                .replaceAll("\\s*\\([^)]*(?:ngày|tuần|days?|weeks?|\\d+w)\\s*\\)", "")
+                .replaceAll("\\s*\\[\\s*Thời lượng:[^\\]]*\\]", "")
+                .replaceAll("\\s*:\\s*$", "")
+                .replaceAll("\\s{2,}", " ")
+                .trim();
+        return cleaned.isEmpty() ? "Sprint 1" : cleaned;
+    }
+
+    private String buildStage1ClarificationFallback(String requirementText) {
+        return "Tôi đã tiếp nhận yêu cầu dự án của bạn. Để lập Bản kế hoạch Sprint sơ bộ bám sát thực tế và đúng chuẩn Agile Scrum, bạn vui lòng chọn nhanh các tiêu chí sau:\n\n"
+                + "1. Phương pháp quản lý và nhịp độ Sprint mong muốn?\n"
+                + "• Option A: Agile/Scrum Sprint 1 tuần (7 ngày) - bàn giao nhanh và linh hoạt\n"
+                + "• Option B: Agile/Scrum Sprint 2 tuần (14 ngày) - phù hợp module kỹ thuật chuyên sâu\n"
+                + "• Option C: Kanban theo luồng công việc ưu tiên\n\n"
+                + "2. Quy mô đội ngũ và thời gian triển khai dự kiến?\n"
+                + "• Option A: Nhóm 2 người (1 Backend/DevOps + 1 Frontend), triển khai trong 4 - 6 tuần\n"
+                + "• Option B: Nhóm 3 - 4 người chuyên biệt (BA/BE/FE/QA), triển khai trong 6 - 8 tuần\n\n"
+                + "3. Hạ tầng triển khai và ngân sách dự kiến?\n"
+                + "• Option A: Tối ưu chi phí bằng Cloud Free-Tier (Vercel + Azure/Docker)\n"
+                + "• Option B: Triển khai Server nội bộ / Docker Local";
+    }
+
+    @SuppressWarnings("unchecked")
+    private String buildStage2DemoPlanFallback(String suggestedSpaceName, Map<String, Object> matchedRagSample) {
+        String projName = (suggestedSpaceName != null && !suggestedSpaceName.isBlank())
+                ? suggestedSpaceName
+                : (matchedRagSample != null && matchedRagSample.get("title") != null
+                        ? matchedRagSample.get("title").toString()
+                        : "Hệ thống Phần mềm Quản lý Dự án");
+
+        if (matchedRagSample != null && matchedRagSample.get("tasks") instanceof List<?> rawList && !rawList.isEmpty()) {
+            Map<String, List<String>> sprintGroups = new LinkedHashMap<>();
+            for (Object itemObj : rawList) {
+                if (itemObj instanceof Map<?, ?> m) {
+                    String sp = normalizeSprintName(asSafeString(m.get("sprint"), "Sprint 1"));
+                    String title = asSafeString(m.get("title"), "");
+                    if (!title.isEmpty()) {
+                        sprintGroups.computeIfAbsent(sp, k -> new ArrayList<>()).add(title);
+                    }
+                }
+            }
+            if (!sprintGroups.isEmpty()) {
+                StringBuilder sb = new StringBuilder();
+                sb.append("**Tên Dự Án Gợi Ý**: ").append(projName).append("\n");
+                sb.append("**Quy Mô Dự Kiến**: ").append(sprintGroups.size())
+                  .append(" Sprint (Mặc định 1 tuần/Sprint, linh hoạt theo độ phức tạp) phân bổ cân đối cho đội ngũ.\n");
+                sb.append("**Căn Cứ Tiêu Chuẩn**: Scrum Guide 2020 & IEEE Std 12207\n");
+                sb.append("**Lộ Trình Các Sprints Dự Kiến**:\n");
+                int idx = 1;
+                for (Map.Entry<String, List<String>> entry : sprintGroups.entrySet()) {
+                    String spKey = entry.getKey();
+                    String scope = spKey.contains(":") ? spKey.substring(spKey.indexOf(":") + 1).trim() : "Triển khai các hạng mục trọng tâm";
+                    sb.append(String.format("- Sprint %d (Tuần %d - 7 ngày): %s\n", idx, idx, scope));
+                    for (String tTitle : entry.getValue()) {
+                        sb.append("  + Task: ").append(tTitle).append("\n");
+                    }
+                    idx++;
+                }
+                sb.append("\n**Xác Nhận Kế Hoạch**:\n");
+                sb.append("Bạn có đồng ý với khung kế hoạch dự kiến này không? Bạn có thể bấm nút duyệt ngay bên dưới hoặc yêu cầu điều chỉnh thêm.");
+                return sb.toString();
+            }
+        }
+
+        return "**Tên Dự Án Gợi Ý**: " + projName + "\n"
+                + "**Quy Mô Dự Kiến**: 4 Sprint (Mỗi Sprint 7 ngày) phân bổ cân đối cho đội ngũ.\n"
+                + "**Căn Cứ Tiêu Chuẩn**: Scrum Guide 2020 & IEEE Std 12207\n"
+                + "**Lộ Trình Các Sprints Dự Kiến**:\n"
+                + "- Sprint 1 (Tuần 1 - 7 ngày): Phân tích yêu cầu, Thiết kế CSDL & Xác thực hệ thống\n"
+                + "  + Task: Phân tích đặc tả nghiệp vụ và thiết kế sơ đồ ERD\n"
+                + "  + Task: Khởi tạo kiến trúc Microservices, API Gateway và Eureka\n"
+                + "  + Task: Xây dựng Auth Service với JWT và phân quyền vai trò\n"
+                + "  + Task: Thiết lập giao diện Đăng nhập, Đăng ký và Layout chính\n"
+                + "- Sprint 2 (Tuần 2 - 7 ngày): Xây dựng các Module nghiệp vụ cốt lõi\n"
+                + "  + Task: Phát triển API quản lý nghiệp vụ chính và phân quyền\n"
+                + "  + Task: Xây dựng giao diện thao tác trực quan và kết nối API\n"
+                + "  + Task: Phát triển luồng tìm kiếm, lọc dữ liệu và nhật ký hoạt động\n"
+                + "- Sprint 3 (Tuần 3 - 7 ngày): Tích hợp tính năng nâng cao & Thông báo thời gian thực\n"
+                + "  + Task: Tích hợp thông báo thời gian thực và gửi Email tự động\n"
+                + "  + Task: Xây dựng Dashboard thống kê tiến độ và xuất báo cáo\n"
+                + "  + Task: Tối ưu hiệu năng truy vấn, Caching và bảo mật API\n"
+                + "- Sprint 4 (Tuần 4 - 7 ngày): Kiểm thử hệ thống (QA/Testing/UAT) và Triển khai\n"
+                + "  + Task: Viết kịch bản Test Cases và kiểm thử tích hợp toàn hệ thống\n"
+                + "  + Task: Kiểm thử nghiệm thu UAT và khắc phục lỗi phát sinh\n"
+                + "  + Task: Đóng gói Docker, thiết lập CI/CD và bàn giao tài liệu\n\n"
+                + "**Xác Nhận Kế Hoạch**:\n"
+                + "Bạn có đồng ý với khung kế hoạch dự kiến này không? Bạn có thể bấm nút duyệt ngay bên dưới hoặc yêu cầu điều chỉnh thêm.";
+    }
+
+    /**
+     * Reconstructs exact WBS tasks directly from the user's approved Demo Plan message if Gemini
+     * times out or returns malformed JSON during Stage 3, guaranteeing zero lost tasks during live demos.
+     */
+    private List<TaskDecompositionResponse.DecomposedTaskItem> buildTasksFromApprovedDemoMessage(String approvalText) {
+        List<TaskDecompositionResponse.DecomposedTaskItem> result = new ArrayList<>();
+        if (approvalText == null || approvalText.isBlank()) return result;
+
+        String[] lines = approvalText.split("\\r?\\n");
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (!line.startsWith("-") || !line.toLowerCase().contains("sprint")) continue;
+            int arrowIdx = line.indexOf("->");
+            if (arrowIdx < 0) continue;
+
+            String sprintHeaderPart = line.substring(1, arrowIdx).trim();
+            String scope = "";
+            java.util.regex.Matcher scopeMatcher = java.util.regex.Pattern.compile("\\[Phạm vi:\\s*([^\\]]+)\\]").matcher(sprintHeaderPart);
+            if (scopeMatcher.find()) {
+                scope = scopeMatcher.group(1).trim();
+            }
+            String sprintNumOnly = sprintHeaderPart
+                    .replaceAll("\\[Phạm vi:[^\\]]*\\]", "")
+                    .replaceAll("\\[Thời lượng:[^\\]]*\\]", "");
+            sprintNumOnly = normalizeSprintName(sprintNumOnly);
+            String fullSprintName = (!scope.isEmpty() && !sprintNumOnly.contains(":"))
+                    ? sprintNumOnly + ": " + scope
+                    : sprintNumOnly;
+
+            String tasksPart = line.substring(arrowIdx + 2).trim();
+            int colonIdx = tasksPart.indexOf(":");
+            if (colonIdx > 0 && tasksPart.substring(0, colonIdx).toUpperCase().contains("TASK")) {
+                tasksPart = tasksPart.substring(colonIdx + 1).trim();
+            }
+
+            String[] rawTasks = tasksPart.split("\\|");
+            for (String rt : rawTasks) {
+                String tTitle = rt.trim().replaceFirst("^Task\\s*\\d+(?:\\.\\d+)?\\s*:\\s*", "").trim();
+                if (tTitle.isEmpty()) continue;
+
+                String lower = tTitle.toLowerCase();
+                String role = "Backend Developer";
+                String priority = "MEDIUM";
+                int estDays = 2;
+                int bufDays = 0;
+                String risk = null;
+
+                if (lower.contains("giao diện") || lower.contains("ui") || lower.contains("frontend")
+                        || lower.contains("next.js") || lower.contains("dashboard") || lower.contains("layout")
+                        || lower.contains("kanban")) {
+                    role = "Frontend Developer";
+                } else if (lower.contains("kiểm thử") || lower.contains("test") || lower.contains("uat") || lower.contains("qa")) {
+                    role = "QA Engineer";
+                } else if (lower.contains("docker") || lower.contains("ci/cd") || lower.contains("deploy") || lower.contains("triển khai")) {
+                    role = "DevOps Engineer";
+                } else if (lower.contains("erd") || lower.contains("schema") || lower.contains("csdl") || lower.contains("kiến trúc")) {
+                    role = "System Architect";
+                }
+
+                if (lower.contains("auth") || lower.contains("jwt") || lower.contains("bảo mật")
+                        || lower.contains("thanh toán") || lower.contains("vnpay") || lower.contains("websocket")
+                        || lower.contains("realtime") || lower.contains("csdl") || lower.contains("erd")) {
+                    priority = "HIGH";
+                    estDays = 3;
+                    bufDays = 1;
+                    risk = "Hạng mục kỹ thuật trọng yếu, cần kiểm tra kỹ theo tiêu chuẩn IEEE 12207 & OWASP Top 10.";
+                } else if (lower.contains("tài liệu") || lower.contains("swagger") || lower.contains("khởi tạo")) {
+                    priority = "LOW";
+                    estDays = 1;
+                }
+
+                result.add(TaskDecompositionResponse.DecomposedTaskItem.builder()
+                        .sprint(fullSprintName)
+                        .title(tTitle)
+                        .description("Triển khai hạng mục: " + tTitle + (scope.isEmpty() ? "" : " thuộc phạm vi " + scope + "."))
+                        .priority(priority)
+                        .estimatedDays(estDays)
+                        .bufferDays(bufDays)
+                        .assignedRole(role)
+                        .riskWarning(risk)
+                        .build());
+            }
+        }
+        return result;
+    }
+
     private String extractJson(String text) {
         if (text == null)
             return "{}";
-        int start = text.indexOf("{");
-        int end = text.lastIndexOf("}");
+        String cleaned = text.trim();
+        if (cleaned.startsWith("```json")) cleaned = cleaned.substring(7);
+        else if (cleaned.startsWith("```")) cleaned = cleaned.substring(3);
+        if (cleaned.endsWith("```")) cleaned = cleaned.substring(0, cleaned.length() - 3);
+        int start = cleaned.indexOf("{");
+        int end = cleaned.lastIndexOf("}");
         if (start >= 0 && end > start) {
-            return text.substring(start, end + 1);
+            String slice = cleaned.substring(start, end + 1);
+            // Safely strip trailing commas before ] or }
+            slice = slice.replaceAll(",\\s*([}\\]])", "$1");
+            return slice;
         }
-        return text;
+        return cleaned;
     }
 
     private AiThreadResponse mapToThreadResponse(AiThread entity) {
