@@ -19,21 +19,44 @@ public class AuthController {
     @PostMapping("/register")
     public ResponseEntity<ApiResponse<UserResponse>> register(@Valid @RequestBody RegisterRequest request) {
         UserResponse response = authService.register(request);
-        return ResponseEntity.ok(ApiResponse.success("User registered successfully", response));
+        return ResponseEntity.ok(ApiResponse.success("Đăng ký tài khoản thành công", response));
     }
 
     @PostMapping("/login")
     public ResponseEntity<ApiResponse<AuthResponse>> login(@Valid @RequestBody LoginRequest request) {
         AuthResponse response = authService.login(request);
-        return ResponseEntity.ok(ApiResponse.success("Login successful", response));
+        return ResponseEntity.ok(ApiResponse.success("Đăng nhập thành công", response));
     }
 
     @GetMapping("/me")
     public ResponseEntity<ApiResponse<UserResponse>> getCurrentUser(@AuthenticationPrincipal CustomUserDetails userDetails) {
         if (userDetails == null) {
-            return ResponseEntity.status(401).body(ApiResponse.error(401, "Unauthorized access"));
+            return ResponseEntity.status(401).body(ApiResponse.error(401, "Phiên đăng nhập không hợp lệ"));
         }
         UserResponse response = authService.getCurrentUser(userDetails.getId());
-        return ResponseEntity.ok(ApiResponse.success("Current user details retrieved", response));
+        return ResponseEntity.ok(ApiResponse.success("Lấy thông tin tài khoản thành công", response));
+    }
+
+    @PostMapping("/forgot-password")
+    public ResponseEntity<ApiResponse<Void>> forgotPassword(@Valid @RequestBody ForgotPasswordRequest request) {
+        authService.sendForgotPasswordOtp(request);
+        return ResponseEntity.ok(ApiResponse.success("Mã OTP 6 chữ số đã được gửi tới email của bạn (hiệu lực 5 phút).", null));
+    }
+
+    @PostMapping("/reset-password")
+    public ResponseEntity<ApiResponse<Void>> resetPassword(@Valid @RequestBody ResetPasswordRequest request) {
+        authService.resetPasswordWithOtp(request);
+        return ResponseEntity.ok(ApiResponse.success("Đặt lại mật khẩu thành công. Vui lòng đăng nhập lại bằng mật khẩu mới.", null));
+    }
+
+    @PostMapping("/change-password")
+    public ResponseEntity<ApiResponse<Void>> changePassword(
+            @AuthenticationPrincipal CustomUserDetails userDetails,
+            @Valid @RequestBody ChangePasswordRequest request) {
+        if (userDetails == null) {
+            return ResponseEntity.status(401).body(ApiResponse.error(401, "Vui lòng đăng nhập để đổi mật khẩu"));
+        }
+        authService.changePassword(userDetails.getId(), request);
+        return ResponseEntity.ok(ApiResponse.success("Đổi mật khẩu thành công. Vui lòng đăng nhập lại.", null));
     }
 }

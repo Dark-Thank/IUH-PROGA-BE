@@ -180,15 +180,14 @@ public class TaskServiceImpl implements TaskService {
         recordLog(updated.getSpaceId(), updated.getId(), updated.getOwnerId(), "STATUS_CHANGE", oldVn, newVn, "Chuyển trạng thái từ '" + oldVn + "' sang '" + newVn + "'");
         notifyWebsocket(updated.getSpaceId(), "UPDATE_STATUS", response);
 
-        // Thông báo nghiệm thu hoặc từ chối duyệt
+        // Chỉ thông báo các mốc quan trọng: Duyệt hoàn thành (DONE), Từ chối nghiệm thu, Chờ duyệt (IN_REVIEW).
+        // Các chuyển trạng thái nội bộ thông thường (Cần làm <-> Đang làm) đã được ghi nhận trong Nhật ký hoạt động, không gửi spam thông báo/email.
         if (newStatus == TaskStatus.DONE && oldStatus != TaskStatus.DONE) {
             appNotificationService.sendTaskApproved(updated, null, null);
         } else if ((oldStatus == TaskStatus.IN_REVIEW || oldStatus == TaskStatus.REVIEW) && newStatus == TaskStatus.IN_PROGRESS) {
             appNotificationService.sendTaskRejected(updated, null, null, null);
         } else if (newStatus == TaskStatus.IN_REVIEW && oldStatus != TaskStatus.IN_REVIEW && oldStatus != TaskStatus.REVIEW) {
             appNotificationService.sendTaskSubmittedForReview(updated, updated.getOwnerId(), null);
-        } else if (oldStatus != newStatus) {
-            appNotificationService.sendTaskStatusChanged(updated, updated.getOwnerId(), null, oldVn, newVn);
         }
 
         return response;

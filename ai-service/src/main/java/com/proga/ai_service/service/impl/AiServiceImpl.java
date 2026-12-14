@@ -28,6 +28,9 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -73,6 +76,11 @@ public class AiServiceImpl implements AiService {
     private volatile String cachedEndpointTemplate = null;
     private volatile String cachedModelName = null;
     private volatile String lastGeminiDiagnostic = "Chưa gọi AI lần nào";
+
+    private record CachedValue<T>(String fingerprint, T value, Instant expiresAt) {}
+    private static final long AI_SNAPSHOT_CACHE_TTL_SECONDS = 300L; // 5 phút nếu dữ liệu không đổi
+    private final Map<Long, CachedValue<String>> pmSummaryCache = new ConcurrentHashMap<>();
+    private final Map<String, CachedValue<SynthesizedReportResponse>> weeklyReportCache = new ConcurrentHashMap<>();
 
     @Override
     @Transactional
@@ -335,13 +343,31 @@ public class AiServiceImpl implements AiService {
                 || reqTextLower.contains("báo cáo đồ án")
                 || reqTextLower.contains("khóa luận tốt nghiệp");
 
+        boolean hasShownDemoPlan = existingMsgs.stream()
+                .filter(m -> m.getSenderType() == SenderType.ASSISTANT && m.getMessageContent() != null)
+                .anyMatch(m -> m.getMessageContent().contains("Lộ Trình Các Sprints Dự Kiến")
+                        || m.getMessageContent().contains("Xác Nhận Kế Hoạch")
+                        || m.getMessageContent().contains("Bản Kế Hoạch Dự Án Sơ Bộ")
+                        || m.getMessageContent().contains("+ Task:"));
+
+        String trimmedReqLower = reqTextLower.trim();
         boolean isExplicitFinalize = !isDocumentUpload && (
-                reqTextLower.contains("chốt task") || reqTextLower.contains("tạo task")
-                || reqTextLower.contains("phân rã ngay") || reqTextLower.contains("bóc tách ngay")
-                || reqTextLower.contains("khởi tạo ngay") || reqTextLower.contains("chốt kế hoạch")
-                || reqTextLower.contains("duyệt kế hoạch") || reqTextLower.contains("thống nhất")
-                || reqTextLower.contains("ok kế hoạch") || reqTextLower.contains("duyệt")
-                || reqTextLower.contains("chốt"));
+                reqTextLower.contains("duyệt và chốt kế hoạch")
+                || reqTextLower.contains("duyệt kế hoạch")
+                || reqTextLower.contains("chốt kế hoạch")
+                || reqTextLower.contains("đồng ý kế hoạch")
+                || reqTextLower.contains("ok kế hoạch")
+                || reqTextLower.contains("xác nhận kế hoạch")
+                || reqTextLower.contains("bắt đầu phân rã")
+                || reqTextLower.contains("phân rã bảng task")
+                || reqTextLower.contains("phân rã ngay")
+                || reqTextLower.contains("bóc tách ngay")
+                || reqTextLower.contains("khởi tạo ngay")
+                || reqTextLower.contains("chốt task")
+                || trimmedReqLower.equals("duyệt")
+                || trimmedReqLower.equals("chốt")
+                || trimmedReqLower.equals("đồng ý")
+                || trimmedReqLower.equals("thống nhất"));
 
         // Save User Prompt into Thread
         messageRepository.save(AiChatMessage.builder()
@@ -381,8 +407,15 @@ public class AiServiceImpl implements AiService {
                 || request.getRequirementText().contains("[NGỮ CẢNH DỰ ÁN ĐANG DIỄN RA:")
                 || request.getRequirementText().contains("[BÁO CÁO PHÂN TÍCH HIỆN TRẠNG DỰ ÁN DÀNH CHO AI AGENT]");
 
-        boolean isClarificationStage = !isExistingSpaceDecompose && !hasExistingDecomposedTasks && (userTurnCount == 1 || isDocumentUpload);
-        boolean isDemoPlanStage = !isExistingSpaceDecompose && !hasExistingDecomposedTasks && !isClarificationStage && !isExplicitFinalize;
+        // STRICT 3-STAGE STATE MACHINE FOR NEW SPACE:
+        // Stage 1 (Turn 1 / doc upload) -> ALWAYS Clarification (tasks = [])
+        // Stage 2 (before Demo Plan shown OR before explicit approval) -> ALWAYS Demo Plan (tasks = [])
+        // Stage 3 -> ONLY when Demo Plan has been shown AND user explicitly approves!
+        boolean isClarificationStage = !isExistingSpaceDecompose && !hasExistingDecomposedTasks
+                && (userTurnCount == 1 || isDocumentUpload);
+        boolean isDemoPlanStage = !isExistingSpaceDecompose && !hasExistingDecomposedTasks
+                && !isClarificationStage
+                && (!hasShownDemoPlan || !isExplicitFinalize);
         boolean isTaskModificationStage = hasExistingDecomposedTasks;
 
         // Only query PgVector on Stage 3 (Full WBS generation) to keep Turn 1 & Turn 2 ultra-fast
@@ -699,7 +732,7 @@ public class AiServiceImpl implements AiService {
                               "sourceUrl": "%s",
                               "tasks": [
                                 {
-                                  "sprint": "Sprint 1: CSDL Schema & Auth Microservices",
+                                "sprint": "Sprint 1: CSDL Schema & Auth Microservices (KHÔNG ghi số ngày như (7 ngày) vào tên Sprint)",
                                   "title": "Tên task ngắn gọn rõ ràng",
                                   "description": "Mô tả công việc chi tiết",
                                   "priority": "HIGH / MEDIUM / LOW / URGENT",
@@ -716,7 +749,9 @@ public class AiServiceImpl implements AiService {
         }
 
         String userPrompt = historyBuilder.toString();
-        String rawResponse = callAiModelJson(systemPrompt, userPrompt);
+        String rawResponse = (isClarificationStage || isDemoPlanStage)
+                ? callAiModelJsonFast(systemPrompt, userPrompt, 2800)
+                : callAiModelJson(systemPrompt, userPrompt);
 
         TaskDecompositionResponse responseObj;
         String jsonPayloadStr;
@@ -727,9 +762,9 @@ public class AiServiceImpl implements AiService {
             Map<String, Object> parsed = objectMapper.readValue(cleanedJson, new TypeReference<Map<String, Object>>() {
             });
 
-            String summary = (String) parsed.getOrDefault("summary", "Đã phân rã yêu cầu thành công");
+            String summary = asSafeString(parsed.get("summary"), "");
             Boolean isDataSufficient = (Boolean) parsed.getOrDefault("isDataSufficient", true);
-            if (isExplicitFinalize) {
+            if (isExplicitFinalize && hasShownDemoPlan) {
                 isDataSufficient = true;
             }
             if (isClarificationStage || isDemoPlanStage) {
@@ -747,16 +782,27 @@ public class AiServiceImpl implements AiService {
                     : (String) parsed.getOrDefault("sourceUrl", ragSourceUrl);
             List<TaskDecompositionResponse.DecomposedTaskItem> taskItems;
 
-            String suggestedSpaceName = (String) parsed.get("suggestedSpaceName");
+            String suggestedSpaceName = asNullableString(parsed.get("suggestedSpaceName"));
 
-            if (!isDataSufficient) {
-                // CLARIFICATION OR DEMO PLAN STAGE: Strictly return empty tasks array!
+            if (isClarificationStage) {
+                // STAGE 1: Strictly return empty tasks & guarantee interactive Option A/B/C
+                taskItems = Collections.emptyList();
+                if (summary.isBlank() || !summary.contains("Option A")) {
+                    summary = buildStage1ClarificationFallback(request.getRequirementText());
+                }
+            } else if (isDemoPlanStage) {
+                // STAGE 2: Strictly return empty tasks & guarantee structured Demo Plan with + Task: items
+                taskItems = Collections.emptyList();
+                if (summary.isBlank() || (!summary.contains("Sprint 1") && !summary.contains("+ Task:"))) {
+                    summary = buildStage2DemoPlanFallback(suggestedSpaceName, matchedRagSample);
+                }
+            } else if (!isDataSufficient) {
                 taskItems = Collections.emptyList();
             } else {
                 List<Map<String, Object>> tasksRaw = (List<Map<String, Object>>) parsed.getOrDefault("tasks",
                         Collections.emptyList());
                 taskItems = tasksRaw.stream().map(t -> TaskDecompositionResponse.DecomposedTaskItem.builder()
-                        .sprint(asSafeString(t.get("sprint"), "Sprint 1"))
+                        .sprint(normalizeSprintName(asSafeString(t.get("sprint"), "Sprint 1")))
                         .title(asSafeString(t.get("title"), "Công việc mới"))
                         .description(asSafeString(t.get("description"), ""))
                         .priority(normalizePriority(t.get("priority")))
@@ -767,6 +813,15 @@ public class AiServiceImpl implements AiService {
                         .suggestedMemberName(asNullableString(t.get("suggestedMemberName")))
                         .riskWarning(asNullableString(t.get("riskWarning")))
                         .build()).collect(Collectors.toList());
+
+                // Stage 3 safety net: if AI returned empty tasks after user explicitly approved Demo Plan,
+                // reconstruct exact WBS tasks directly from the approved Demo Plan message!
+                if (taskItems.isEmpty()) {
+                    taskItems = buildTasksFromApprovedDemoMessage(request.getRequirementText());
+                }
+                if (summary.isBlank()) {
+                    summary = "Đã phân rã chi tiết danh sách công việc WBS theo đúng kế hoạch Sprint đã duyệt.";
+                }
             }
 
             List<TaskDecompositionResponse.RagCitationItem> citationItems = List.of(
@@ -775,7 +830,7 @@ public class AiServiceImpl implements AiService {
                             .title("IEEE Std 12207-2017: Systems and Software Lifecycle Processes")
                             .sourceUrl("https://standards.ieee.org/ieee/12207/6182/")
                             .snippet(
-                                    "Quy định chuẩn hóa các giai đoạn vòng đời phát triển phần mềm (Software Lifecycle Processes) từ phân tích yêu cầu, kiến trúc DB đến kiểm thử.")
+                                    "Quy định chuẩn hóa các giai đoạn vòng đời phát triển phần mềm từ phân tích yêu cầu, kiến trúc DB đến kiểm thử.")
                             .priorityLevel("RẤT CAO")
                             .build(),
                     TaskDecompositionResponse.RagCitationItem.builder()
@@ -783,7 +838,7 @@ public class AiServiceImpl implements AiService {
                             .title("The Scrum Guide (2020 edition) - Official Scrum Framework")
                             .sourceUrl("https://scrumguides.org/scrum-guide.html")
                             .snippet(
-                                    "Quy chuẩn bóc tách Sprint 1-2 tuần, quản lý Product Backlog, phân công vai trò (PO/Dev/QA) và ước tính nỗ lực công việc.")
+                                    "Quy chuẩn bóc tách Sprint 1-2 tuần, quản lý Product Backlog, phân công vai trò và ước tính nỗ lực công việc.")
                             .priorityLevel("RẤT CAO")
                             .build(),
                     TaskDecompositionResponse.RagCitationItem.builder()
@@ -799,7 +854,7 @@ public class AiServiceImpl implements AiService {
                             .title("Public Enterprise Jira Project Trackers & PM Excel Templates")
                             .sourceUrl("https://www.atlassian.com/agile/project-management/work-breakdown-structure")
                             .snippet(
-                                    "Mẫu ước tính thời gian (Estimate Benchmark 1-3 ngày/task), thời gian dự phòng rủi ro (bufferDays) và phân bổ nhân lực vừa sức.")
+                                    "Mẫu ước tính thời gian (1-3 ngày/task), thời gian dự phòng rủi ro và phân bổ nhân lực vừa sức.")
                             .priorityLevel("CAO")
                             .build());
 
@@ -817,40 +872,8 @@ public class AiServiceImpl implements AiService {
             jsonPayloadStr = objectMapper.writeValueAsString(taskItems);
 
         } catch (Exception e) {
-            log.error("Error parsing AI JSON response, generating RAG fallback structure: {}", e.getMessage());
-
-            // Rich RAG Fallback Response using matched sample
-            List<TaskDecompositionResponse.DecomposedTaskItem> fallbackItems = new ArrayList<>();
-            String fallbackSummary = "Đã phân rã bài toán dựa trên kho tri thức RAG";
-
-            if (matchedRagSample != null && matchedRagSample.containsKey("tasks")) {
-                fallbackSummary = (String) matchedRagSample.getOrDefault("summary", fallbackSummary);
-                List<Map<String, Object>> sampleTasks = (List<Map<String, Object>>) matchedRagSample.get("tasks");
-                for (Map<String, Object> st : sampleTasks) {
-                    fallbackItems.add(TaskDecompositionResponse.DecomposedTaskItem.builder()
-                            .sprint((String) st.getOrDefault("sprint", "Sprint 1"))
-                            .title((String) st.get("title"))
-                            .description((String) st.get("description"))
-                            .priority((String) st.getOrDefault("priority", "HIGH"))
-                            .estimatedDays(
-                                    st.get("estimatedDays") != null ? ((Number) st.get("estimatedDays")).intValue() : 2)
-                            .bufferDays(st.get("bufferDays") != null ? ((Number) st.get("bufferDays")).intValue() : 0)
-                            .assignedRole((String) st.getOrDefault("assignedRole", "Backend Developer"))
-                            .riskWarning((String) st.get("riskWarning"))
-                            .build());
-                }
-            } else {
-                fallbackItems.add(TaskDecompositionResponse.DecomposedTaskItem.builder()
-                        .sprint("Sprint 1")
-                        .title("Phân tích & Thiết kế Schema Cơ sở dữ liệu")
-                        .description("Tạo sơ đồ ERD và DDL cho các bảng trong hệ thống")
-                        .priority("URGENT")
-                        .estimatedDays(3)
-                        .bufferDays(1)
-                        .assignedRole("Database Architect")
-                        .riskWarning("Cần kiểm tra kỹ ràng buộc để tránh lỗi về sau")
-                        .build());
-            }
+            log.error("Error parsing AI JSON response (stage1={}, stage2={}, stage4={}): {}",
+                    isClarificationStage, isDemoPlanStage, isTaskModificationStage, e.getMessage());
 
             List<TaskDecompositionResponse.RagCitationItem> fallbackCitations = List.of(
                     TaskDecompositionResponse.RagCitationItem.builder()
@@ -868,19 +891,119 @@ public class AiServiceImpl implements AiService {
                             .priorityLevel("RẤT CAO")
                             .build());
 
-            responseObj = TaskDecompositionResponse.builder()
-                    .threadId(thread.getId())
-                    .summary(fallbackSummary)
-                    .sourceReference(ragSourceRef)
-                    .sourceUrl(ragSourceUrl)
-                    .citations(fallbackCitations)
-                    .tasks(fallbackItems)
-                    .build();
-
-            try {
-                jsonPayloadStr = objectMapper.writeValueAsString(fallbackItems);
-            } catch (Exception ignored) {
+            // STRICT STAGE-AWARE FALLBACK: NEVER jump straight to Canvas during Stage 1 or Stage 2!
+            if (isClarificationStage) {
+                responseObj = TaskDecompositionResponse.builder()
+                        .threadId(thread.getId())
+                        .suggestedSpaceName("Dự Án Phần Mềm PROGA")
+                        .summary(buildStage1ClarificationFallback(request.getRequirementText()))
+                        .sourceReference(ragSourceRef)
+                        .sourceUrl(ragSourceUrl)
+                        .sourceUrls(allCitationUrls)
+                        .citations(fallbackCitations)
+                        .tasks(Collections.emptyList())
+                        .build();
                 jsonPayloadStr = "[]";
+            } else if (isDemoPlanStage) {
+                responseObj = TaskDecompositionResponse.builder()
+                        .threadId(thread.getId())
+                        .suggestedSpaceName(matchedRagSample != null
+                                ? asNullableString(matchedRagSample.get("title"))
+                                : "Dự Án Phần Mềm PROGA")
+                        .summary(buildStage2DemoPlanFallback(null, matchedRagSample))
+                        .sourceReference(ragSourceRef)
+                        .sourceUrl(ragSourceUrl)
+                        .sourceUrls(allCitationUrls)
+                        .citations(fallbackCitations)
+                        .tasks(Collections.emptyList())
+                        .build();
+                jsonPayloadStr = "[]";
+            } else if (isTaskModificationStage) {
+                // Preserve existing Canvas tasks instead of overwriting with unrelated RAG sample
+                List<TaskDecompositionResponse.DecomposedTaskItem> preserved = new ArrayList<>();
+                try {
+                    List<Map<String, Object>> prevRaw = objectMapper.readValue(
+                            lastAssistantTaskJson, new TypeReference<List<Map<String, Object>>>() {});
+                    for (Map<String, Object> st : prevRaw) {
+                        preserved.add(TaskDecompositionResponse.DecomposedTaskItem.builder()
+                                .sprint(normalizeSprintName(asSafeString(st.get("sprint"), "Sprint 1")))
+                                .title(asSafeString(st.get("title"), "Công việc"))
+                                .description(asSafeString(st.get("description"), ""))
+                                .priority(normalizePriority(st.get("priority")))
+                                .estimatedDays(parseSafeInt(st.get("estimatedDays"), 2, 1))
+                                .bufferDays(parseSafeInt(st.get("bufferDays"), 0, 0))
+                                .assignedRole(asSafeString(st.get("assignedRole"), "Backend Developer"))
+                                .suggestedMemberName(asNullableString(st.get("suggestedMemberName")))
+                                .riskWarning(asNullableString(st.get("riskWarning")))
+                                .build());
+                    }
+                } catch (Exception ignored) {}
+
+                responseObj = TaskDecompositionResponse.builder()
+                        .threadId(thread.getId())
+                        .summary("Hệ thống tạm giữ nguyên danh sách công việc hiện tại trên bảng Preview do AI phản hồi chậm. Bạn có thể gửi lại yêu cầu chỉnh sửa.")
+                        .sourceReference(ragSourceRef)
+                        .sourceUrl(ragSourceUrl)
+                        .sourceUrls(allCitationUrls)
+                        .citations(fallbackCitations)
+                        .tasks(preserved)
+                        .build();
+                try {
+                    jsonPayloadStr = objectMapper.writeValueAsString(preserved);
+                } catch (Exception ignored) {
+                    jsonPayloadStr = "[]";
+                }
+            } else {
+                // STAGE 3 FALLBACK: First reconstruct EXACT Sprints & Tasks from user's approved Demo Plan!
+                List<TaskDecompositionResponse.DecomposedTaskItem> fallbackItems =
+                        buildTasksFromApprovedDemoMessage(request.getRequirementText());
+                String fallbackSummary = "Đã phân rã chi tiết toàn bộ danh sách công việc WBS theo đúng các Sprint và đầu việc bạn đã phê duyệt.";
+
+                if (fallbackItems.isEmpty() && matchedRagSample != null && matchedRagSample.containsKey("tasks")) {
+                    fallbackSummary = (String) matchedRagSample.getOrDefault("summary",
+                            "Đã phân rã bài toán dựa trên kho tri thức chuẩn Agile Scrum.");
+                    List<Map<String, Object>> sampleTasks = (List<Map<String, Object>>) matchedRagSample.get("tasks");
+                    for (Map<String, Object> st : sampleTasks) {
+                        fallbackItems.add(TaskDecompositionResponse.DecomposedTaskItem.builder()
+                                .sprint(normalizeSprintName((String) st.getOrDefault("sprint", "Sprint 1")))
+                                .title((String) st.get("title"))
+                                .description((String) st.get("description"))
+                                .priority(normalizePriority(st.get("priority")))
+                                .estimatedDays(parseSafeInt(st.get("estimatedDays"), 2, 1))
+                                .bufferDays(parseSafeInt(st.get("bufferDays"), 0, 0))
+                                .assignedRole((String) st.getOrDefault("assignedRole", "Backend Developer"))
+                                .riskWarning((String) st.get("riskWarning"))
+                                .build());
+                    }
+                }
+                if (fallbackItems.isEmpty()) {
+                    fallbackItems.add(TaskDecompositionResponse.DecomposedTaskItem.builder()
+                            .sprint("Sprint 1: Khởi tạo & Thiết kế")
+                            .title("Phân tích & Thiết kế Schema Cơ sở dữ liệu")
+                            .description("Tạo sơ đồ ERD và DDL cho các bảng trong hệ thống")
+                            .priority("URGENT")
+                            .estimatedDays(2)
+                            .bufferDays(1)
+                            .assignedRole("Backend Developer")
+                            .riskWarning("Cần kiểm tra kỹ ràng buộc khóa ngoại theo chuẩn thiết kế CSDL")
+                            .build());
+                }
+
+                responseObj = TaskDecompositionResponse.builder()
+                        .threadId(thread.getId())
+                        .summary(fallbackSummary)
+                        .sourceReference(ragSourceRef)
+                        .sourceUrl(ragSourceUrl)
+                        .sourceUrls(allCitationUrls)
+                        .citations(fallbackCitations)
+                        .tasks(fallbackItems)
+                        .build();
+
+                try {
+                    jsonPayloadStr = objectMapper.writeValueAsString(fallbackItems);
+                } catch (Exception ignored) {
+                    jsonPayloadStr = "[]";
+                }
             }
         }
 
@@ -900,74 +1023,462 @@ public class AiServiceImpl implements AiService {
     public AiChatMessageResponse analyzePmProgressAndRisk(long spaceId) {
         AiThreadResponse thread = getOrCreateThread(spaceId, AgentType.PM);
 
-        List<TaskDto> tasks = Collections.emptyList();
-        SpaceDto space = null;
+        // Fetch Space, Tasks, Sprints, Members IN PARALLEL to minimize latency
+        CompletableFuture<SpaceDto> spaceFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                ApiResponse<SpaceDto> r = workspaceClient.getSpaceById(spaceId);
+                return r != null ? r.getData() : null;
+            } catch (Exception e) {
+                log.warn("Failed to fetch space {}: {}", spaceId, e.getMessage());
+                return null;
+            }
+        });
+        CompletableFuture<List<TaskDto>> tasksFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                ApiResponse<List<TaskDto>> r = workspaceClient.getTasksBySpace(spaceId);
+                return r != null && r.getData() != null ? r.getData() : Collections.emptyList();
+            } catch (Exception e) {
+                log.warn("Failed to fetch tasks for space {}: {}", spaceId, e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+        CompletableFuture<List<Map<String, Object>>> sprintsFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                ApiResponse<List<Map<String, Object>>> r = workspaceClient.getSprintsBySpace(spaceId);
+                return r != null && r.getData() != null ? r.getData() : Collections.emptyList();
+            } catch (Exception e) {
+                log.warn("Failed to fetch sprints for space {}: {}", spaceId, e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+        CompletableFuture<List<Map<String, Object>>> membersFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                ApiResponse<List<Map<String, Object>>> r = workspaceClient.getSpaceMembers(spaceId);
+                return r != null && r.getData() != null ? r.getData() : Collections.emptyList();
+            } catch (Exception e) {
+                log.warn("Failed to fetch members for space {}: {}", spaceId, e.getMessage());
+                return Collections.emptyList();
+            }
+        });
 
-        try {
-            ApiResponse<SpaceDto> spaceResp = workspaceClient.getSpaceById(spaceId);
-            if (spaceResp != null && spaceResp.getData() != null) {
-                space = spaceResp.getData();
-            }
-            ApiResponse<List<TaskDto>> tasksResp = workspaceClient.getTasksBySpace(spaceId);
-            if (tasksResp != null && tasksResp.getData() != null) {
-                tasks = tasksResp.getData();
-            }
-        } catch (Exception e) {
-            log.warn("Failed to fetch space/task information via Feign client: {}", e.getMessage());
+        CompletableFuture.allOf(spaceFuture, tasksFuture, sprintsFuture, membersFuture).join();
+
+        SpaceDto space = spaceFuture.join();
+        List<TaskDto> allTasks = tasksFuture.join();
+        List<Map<String, Object>> sprints = sprintsFuture.join();
+        List<Map<String, Object>> members = membersFuture.join();
+
+        String fingerprint = computeTasksFingerprint(allTasks, sprints, 0);
+        CachedValue<String> cached = pmSummaryCache.get(spaceId);
+        if (cached != null && cached.fingerprint().equals(fingerprint) && Instant.now().isBefore(cached.expiresAt())) {
+            log.info("PM risk summary cache HIT for space {} (0 tokens used)", spaceId);
+            return AiChatMessageResponse.builder()
+                    .threadId(thread.getId())
+                    .senderType(SenderType.ASSISTANT)
+                    .messageContent(cached.value())
+                    .createdAt(java.time.LocalDateTime.now())
+                    .build();
         }
 
-        long total = tasks.size();
-        long done = tasks.stream().filter(t -> "DONE".equalsIgnoreCase(t.getStatus())).count();
-        long inProgress = tasks.stream().filter(t -> "IN_PROGRESS".equalsIgnoreCase(t.getStatus())).count();
-        long todo = tasks.stream().filter(t -> "TODO".equalsIgnoreCase(t.getStatus())).count();
-        long review = tasks.stream().filter(t -> "IN_REVIEW".equalsIgnoreCase(t.getStatus()) || "REVIEW".equalsIgnoreCase(t.getStatus())).count();
+        Map<Long, String> taskCodeMap = buildSpaceTaskCodeMap(allTasks);
+        Set<Long> futureSprintIds = extractFutureSprintIds(sprints);
+        String activeSprintName = findActiveSprintName(sprints);
+        java.time.LocalDateTime now = java.time.LocalDateTime.now();
 
-        String spaceName = space != null ? space.getName() : "Space #" + spaceId;
+        long total = allTasks.size();
+        long done = allTasks.stream().filter(t -> "DONE".equalsIgnoreCase(t.getStatus())).count();
+        long inReview = allTasks.stream().filter(t -> "IN_REVIEW".equalsIgnoreCase(t.getStatus()) || "REVIEW".equalsIgnoreCase(t.getStatus())).count();
+        long inProgress = allTasks.stream().filter(t -> "IN_PROGRESS".equalsIgnoreCase(t.getStatus())).count();
+        long todo = Math.max(0, total - done - inReview - inProgress);
 
-        String systemPrompt = """
-                Bạn là PM Agent (Project Manager & Risk Advisor) chuyên nghiệp cho hệ thống PROGA.
-                Nhiệm vụ của bạn là tóm tắt tiến độ công việc trong Space, phát hiện rủi ro trễ deadline, và đề xuất giải pháp xử lý.
-                """;
+        // Exclude FUTURE sprint tasks from risk & bottleneck evaluation
+        List<TaskDto> activeScopeTasks = allTasks.stream()
+                .filter(t -> t.getSprintId() == null || !futureSprintIds.contains(t.getSprintId()))
+                .collect(Collectors.toList());
+        long futureExcluded = Math.max(0, total - activeScopeTasks.size());
 
-        String userPrompt = String.format("""
-                Hãy phân tích tiến độ cho Space '%s' (ID: %d):
-                - Tổng số công việc: %d
-                - Đã hoàn thành (DONE): %d
-                - Đang thực hiện (IN_PROGRESS): %d
-                - Đang chờ duyệt (REVIEW): %d
-                - Cần làm (TODO): %d
+        List<TaskDto> openActiveTasks = activeScopeTasks.stream()
+                .filter(t -> !"DONE".equalsIgnoreCase(t.getStatus()))
+                .collect(Collectors.toList());
 
-                Chi tiết danh sách công việc:
-                %s
+        long overdue = openActiveTasks.stream()
+                .filter(t -> t.getDueDate() != null && t.getDueDate().isBefore(now))
+                .count();
 
-                Yêu cầu báo cáo:
-                1. Tóm tắt tỷ lệ hoàn thành dự án.
-                2. Phân tích rủi ro trễ tiến độ (nếu số công việc TODO / IN_PROGRESS còn nhiều).
-                3. Đề xuất hành động cho PM để đẩy nhanh tiến độ.
-                """,
-                spaceName, spaceId, total, done, inProgress, review, todo,
-                tasks.stream()
-                        .map(t -> String.format("- [%s] %s (Trạng thái: %s, Ưu tiên: %s)", t.getId(), t.getTitle(),
-                                t.getStatus(), t.getPriority()))
-                        .collect(Collectors.joining("\n")));
+        String spaceName = space != null ? space.getName() : "Không gian #" + spaceId;
+        String generatedAt = now.format(java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"));
 
-        // Save User Request
+        Map<String, Object> metricsMap = new LinkedHashMap<>();
+        metricsMap.put("total", total);
+        metricsMap.put("done", done);
+        metricsMap.put("inReview", inReview);
+        metricsMap.put("inProgress", inProgress);
+        metricsMap.put("todo", todo);
+        metricsMap.put("overdue", overdue);
+        metricsMap.put("futureExcluded", futureExcluded);
+        metricsMap.put("activeSprintName", activeSprintName != null ? activeSprintName : "");
+        metricsMap.put("generatedAt", generatedAt);
+
+        // Sort open active tasks by urgency so we only send the top 12 risky items (saves ~75% tokens)
+        List<TaskDto> prioritizedOpen = openActiveTasks.stream()
+                .sorted((a, b) -> Integer.compare(computeRiskScore(b, now), computeRiskScore(a, now)))
+                .limit(12)
+                .collect(Collectors.toList());
+
+        Map<String, Object> finalPayload = buildDeterministicPmRiskPayload(
+                spaceName, metricsMap, prioritizedOpen, taskCodeMap, members, now);
+
+        if (!prioritizedOpen.isEmpty()) {
+            try {
+                String systemPrompt = """
+                        Bạn là Schedule Risk Warning Agent của hệ thống quản lý dự án IUH-PROGA.
+                        Hãy phân tích tiến độ, rủi ro và điểm nghẽn hiện tại một cách súc tích, thực tế, dễ đọc cho Quản lý dự án.
+                        QUY TẮC BẮT BUỘC:
+                        1. 100% tiếng Việt tự nhiên. Tuyệt đối KHÔNG dùng mã tiếng Anh như TODO, IN_PROGRESS, IN_REVIEW, DONE, URGENT, HIGH, MEDIUM, LOW và KHÔNG chèn tiếng Anh trong dấu ngoặc đơn.
+                        2. Tuyệt đối KHÔNG dùng ký tự markdown như **, *, `, # trong nội dung chuỗi JSON.
+                        3. Dùng chính xác mã công việc (Task-1, Task-2...) như danh sách được cung cấp.
+                        4. Mỗi mục ngắn gọn 1-2 câu, đi thẳng vào nguyên nhân và cách xử lý cụ thể.
+                        5. Chỉ trả về đúng JSON thuần theo schema yêu cầu.
+                        """;
+
+                StringBuilder taskLines = new StringBuilder();
+                java.time.format.DateTimeFormatter df = java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy");
+                for (TaskDto t : prioritizedOpen) {
+                    String code = taskCodeMap.getOrDefault(t.getId(), "Task-" + t.getId());
+                    String assignee = resolveMemberName(t.getOwnerId(), members);
+                    String dueStr = t.getDueDate() != null ? t.getDueDate().format(df) : "Chưa đặt hạn";
+                    String lateTag = "";
+                    if (t.getDueDate() != null && t.getDueDate().isBefore(now)) {
+                        long daysLate = Math.max(1, java.time.temporal.ChronoUnit.DAYS.between(t.getDueDate().toLocalDate(), now.toLocalDate()));
+                        lateTag = " [Quá hạn " + daysLate + " ngày]";
+                    }
+                    taskLines.append(String.format("- %s | %s | Trạng thái: %s | Ưu tiên: %s | Phụ trách: %s | Hạn: %s%s\n",
+                            code, t.getTitle(), translateStatusVi(t.getStatus()), translatePriorityVi(t.getPriority()),
+                            assignee, dueStr, lateTag));
+                }
+
+                String userPrompt = String.format("""
+                        Dự án: %s%s
+                        Số liệu toàn không gian: Tổng %d việc | Đã hoàn thành: %d | Chờ duyệt: %d | Đang thực hiện: %d | Cần làm: %d | Quá hạn (Sprint hiện tại): %d%s
+
+                        Danh sách công việc trọng tâm đang mở (đã loại bỏ các Sprint sắp tới):
+                        %s
+                        Trả về đúng JSON thuần với cấu trúc sau:
+                        {
+                          "summaryNote": "2 câu đánh giá súc tích tình hình tiến độ hiện tại và trọng tâm cần xử lý ngay",
+                          "criticalRisks": [
+                            { "taskCode": "Task-X", "title": "Tên ngắn gọn", "detail": "1 câu nêu rõ rủi ro thực tế (trễ hạn, chưa phân công, ưu tiên khẩn cấp...)" }
+                          ],
+                          "bottlenecks": [
+                            { "area": "Tên khu vực hoặc cột Kanban", "detail": "1 câu mô tả điểm nghẽn hiện tại và tác động" }
+                          ],
+                          "actionPlan": [
+                            { "title": "Tiêu đề hành động ngắn (tối đa 10 từ)", "detail": "1 câu hướng dẫn thực hiện cụ thể gắn mã Task-X, không lặp lại tiêu đề" }
+                          ],
+                          "priorityTable": [
+                            { "taskCode": "Task-X", "title": "Tên công việc", "status": "Chờ duyệt | Đang thực hiện | Cần làm", "priority": "Khẩn cấp | Cao | Trung bình | Thấp", "action": "Hành động ngắn gọn" }
+                          ]
+                        }
+                        Giới hạn: criticalRisks tối đa 3 mục, bottlenecks tối đa 3 mục, actionPlan đúng 4 mục, priorityTable tối đa 5 mục.
+                        """,
+                        spaceName,
+                        activeSprintName != null && !activeSprintName.isBlank() ? " | Sprint đang chạy: " + activeSprintName : "",
+                        total, done, inReview, inProgress, todo, overdue,
+                        futureExcluded > 0 ? " | Đã loại trừ " + futureExcluded + " việc thuộc Sprint sắp tới" : "",
+                        taskLines);
+
+                String rawJson = callAiModelJsonFast(systemPrompt, userPrompt, 1400);
+                if (rawJson != null && !rawJson.isBlank()) {
+                    String cleaned = stripJsonFence(rawJson);
+                    Map<String, Object> aiMap = objectMapper.readValue(cleaned, new TypeReference<Map<String, Object>>() {});
+                    if (aiMap.get("summaryNote") != null && !aiMap.get("summaryNote").toString().isBlank()) {
+                        finalPayload.put("summaryNote", aiMap.get("summaryNote").toString().trim());
+                    }
+                    if (aiMap.get("criticalRisks") instanceof List<?> list && !list.isEmpty()) {
+                        finalPayload.put("criticalRisks", list);
+                    }
+                    if (aiMap.get("bottlenecks") instanceof List<?> list && !list.isEmpty()) {
+                        finalPayload.put("bottlenecks", list);
+                    }
+                    if (aiMap.get("actionPlan") instanceof List<?> list && !list.isEmpty()) {
+                        finalPayload.put("actionPlan", list);
+                    }
+                    if (aiMap.get("priorityTable") instanceof List<?> list && !list.isEmpty()) {
+                        finalPayload.put("priorityTable", list);
+                    }
+                }
+            } catch (Exception e) {
+                log.warn("PM risk AI call fell back to deterministic JSON: {}", e.getMessage());
+            }
+        }
+
+        String resultJson;
+        try {
+            resultJson = objectMapper.writeValueAsString(finalPayload);
+        } catch (Exception e) {
+            resultJson = "{\"metrics\":" + metricsMap + ",\"summaryNote\":\"Đã tổng hợp dữ liệu tiến độ dự án.\"}";
+        }
+
+        pmSummaryCache.put(spaceId, new CachedValue<>(fingerprint, resultJson, Instant.now().plusSeconds(AI_SNAPSHOT_CACHE_TTL_SECONDS)));
+
+        // Save User Request & Assistant Message
         messageRepository.save(AiChatMessage.builder()
                 .threadId(thread.getId())
                 .senderType(SenderType.USER)
-                .messageContent("Yêu cầu tóm tắt tiến độ và đánh giá rủi ro cho Space ID: " + spaceId)
+                .messageContent("Yêu cầu phân tích tiến độ và đánh giá rủi ro cho không gian #" + spaceId)
                 .build());
 
-        String analysisResult = callAiModel(systemPrompt, userPrompt);
-
-        // Save Assistant Message
         AiChatMessage assistantMsg = messageRepository.save(AiChatMessage.builder()
                 .threadId(thread.getId())
                 .senderType(SenderType.ASSISTANT)
-                .messageContent(analysisResult)
+                .messageContent(resultJson)
                 .build());
 
         return mapToMessageResponse(assistantMsg);
+    }
+
+    private int computeRiskScore(TaskDto t, java.time.LocalDateTime now) {
+        int score = 0;
+        if (t.getDueDate() != null && t.getDueDate().isBefore(now)) score += 100;
+        else if (t.getDueDate() != null && t.getDueDate().isBefore(now.plusDays(2))) score += 50;
+        String st = t.getStatus() != null ? t.getStatus().toUpperCase() : "";
+        if ("IN_REVIEW".equals(st) || "REVIEW".equals(st)) score += 45;
+        else if ("IN_PROGRESS".equals(st)) score += 30;
+        else score += 10;
+        String pr = t.getPriority() != null ? t.getPriority().toUpperCase() : "";
+        if ("URGENT".equals(pr)) score += 40;
+        else if ("HIGH".equals(pr)) score += 25;
+        else if ("MEDIUM".equals(pr)) score += 10;
+        if (t.getOwnerId() == null) score += 20;
+        return score;
+    }
+
+    private Map<String, Object> buildDeterministicPmRiskPayload(
+            String spaceName,
+            Map<String, Object> metricsMap,
+            List<TaskDto> prioritizedOpen,
+            Map<Long, String> taskCodeMap,
+            List<Map<String, Object>> members,
+            java.time.LocalDateTime now) {
+        long total = ((Number) metricsMap.getOrDefault("total", 0)).longValue();
+        long done = ((Number) metricsMap.getOrDefault("done", 0)).longValue();
+        long inReview = ((Number) metricsMap.getOrDefault("inReview", 0)).longValue();
+        long inProgress = ((Number) metricsMap.getOrDefault("inProgress", 0)).longValue();
+        long overdue = ((Number) metricsMap.getOrDefault("overdue", 0)).longValue();
+        int donePct = total > 0 ? (int) Math.round((done * 100.0) / total) : 0;
+
+        String summaryNote = String.format(
+                "Dự án %s hiện hoàn thành %d/%d công việc (%d%%).%s%s",
+                spaceName, done, total, donePct,
+                overdue > 0 ? " Có " + overdue + " công việc quá hạn cần ưu tiên xử lý ngay." : "",
+                inReview > 0 ? " Hiện có " + inReview + " công việc đang chờ Quản lý nghiệm thu." : " Nhịp độ triển khai các đầu việc hiện tại đang ổn định.");
+
+        List<Map<String, String>> criticalRisks = new ArrayList<>();
+        java.time.format.DateTimeFormatter df = java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy");
+        for (TaskDto t : prioritizedOpen) {
+            if (criticalRisks.size() >= 3) break;
+            String code = taskCodeMap.getOrDefault(t.getId(), "Task-" + t.getId());
+            boolean isLate = t.getDueDate() != null && t.getDueDate().isBefore(now);
+            boolean isUnassigned = t.getOwnerId() == null;
+            boolean isUrgent = "URGENT".equalsIgnoreCase(t.getPriority());
+            if (isLate) {
+                long daysLate = Math.max(1, java.time.temporal.ChronoUnit.DAYS.between(t.getDueDate().toLocalDate(), now.toLocalDate()));
+                criticalRisks.add(Map.of(
+                        "taskCode", code,
+                        "title", t.getTitle(),
+                        "detail", "Đã quá hạn " + daysLate + " ngày (hạn " + t.getDueDate().format(df) + "), hiện ở trạng thái " + translateStatusVi(t.getStatus()) + " do " + resolveMemberName(t.getOwnerId(), members) + " phụ trách."
+                ));
+            } else if (isUnassigned) {
+                criticalRisks.add(Map.of(
+                        "taskCode", code,
+                        "title", t.getTitle(),
+                        "detail", "Chưa có người phụ trách trong Sprint hiện tại (mức ưu tiên " + translatePriorityVi(t.getPriority()) + "), dễ gây chậm dây chuyền."
+                ));
+            } else if (isUrgent) {
+                criticalRisks.add(Map.of(
+                        "taskCode", code,
+                        "title", t.getTitle(),
+                        "detail", "Công việc mức Khẩn cấp đang ở trạng thái " + translateStatusVi(t.getStatus()) + ", cần theo sát tiến độ bàn giao."
+                ));
+            }
+        }
+
+        List<Map<String, String>> bottlenecks = new ArrayList<>();
+        if (inReview > 0) {
+            bottlenecks.add(Map.of(
+                    "area", "Cột Chờ duyệt",
+                    "detail", "Đang tồn đọng " + inReview + " công việc chờ Quản lý kiểm tra và nghiệm thu sang Đã hoàn thành."
+            ));
+        }
+        if (overdue > 0) {
+            bottlenecks.add(Map.of(
+                    "area", "Tiến độ hạn chót",
+                    "detail", "Có " + overdue + " công việc vượt hạn cam kết trong Sprint hiện tại, cần rà soát nguyên nhân hoặc san sẻ khối lượng."
+            ));
+        }
+        long unassignedCount = prioritizedOpen.stream().filter(t -> t.getOwnerId() == null).count();
+        if (unassignedCount > 0) {
+            bottlenecks.add(Map.of(
+                    "area", "Phân công nhân sự",
+                    "detail", "Có " + unassignedCount + " công việc đang mở chưa được giao người thực hiện."
+            ));
+        }
+        if (bottlenecks.isEmpty()) {
+            bottlenecks.add(Map.of(
+                    "area", "Luồng Kanban hiện tại",
+                    "detail", "Không ghi nhận tình trạng ùn tắc đáng kể tại các cột Đang thực hiện và Chờ duyệt."
+            ));
+        }
+
+        List<Map<String, String>> actionPlan = new ArrayList<>();
+        if (inReview > 0) {
+            actionPlan.add(Map.of(
+                    "title", "Nghiệm thu nhanh các thẻ chờ duyệt",
+                    "detail", "Kiểm tra và phê duyệt " + inReview + " công việc ở cột Chờ duyệt để ghi nhận hoàn tất kịp thời."
+            ));
+        }
+        if (overdue > 0) {
+            actionPlan.add(Map.of(
+                    "title", "Tháo gỡ công việc đã quá hạn",
+                    "detail", "Trao đổi trực tiếp với người phụ trách của " + overdue + " công việc trễ hạn để hỗ trợ kỹ thuật hoặc điều chỉnh hạn hợp lý."
+            ));
+        }
+        if (unassignedCount > 0) {
+            actionPlan.add(Map.of(
+                    "title", "Phân công ngay việc chưa có người làm",
+                    "detail", "Giao " + unassignedCount + " công việc còn trống người phụ trách cho các thành viên đang có tải thấp."
+            ));
+        }
+        if (actionPlan.size() < 4 && inProgress > 0) {
+            actionPlan.add(Map.of(
+                    "title", "Theo sát các đầu việc đang thực hiện",
+                    "detail", "Đôn đốc " + inProgress + " công việc đang triển khai để đảm bảo bàn giao đúng mốc Sprint."
+            ));
+        }
+        if (actionPlan.size() < 4) {
+            actionPlan.add(Map.of(
+                    "title", "Rà soát cân bằng tải thành viên",
+                    "detail", "Kiểm tra khối lượng công việc từng thành viên để san sẻ kịp thời, tránh dồn việc vào một cá nhân."
+            ));
+        }
+
+        List<Map<String, String>> priorityTable = new ArrayList<>();
+        for (TaskDto t : prioritizedOpen.stream().limit(5).collect(Collectors.toList())) {
+            String code = taskCodeMap.getOrDefault(t.getId(), "Task-" + t.getId());
+            String stVi = translateStatusVi(t.getStatus());
+            String prVi = translatePriorityVi(t.getPriority());
+            String act;
+            if ("IN_REVIEW".equalsIgnoreCase(t.getStatus()) || "REVIEW".equalsIgnoreCase(t.getStatus())) {
+                act = "Kiểm tra kết quả và nghiệm thu";
+            } else if (t.getDueDate() != null && t.getDueDate().isBefore(now)) {
+                act = "Ưu tiên hoàn tất ngay do đã quá hạn";
+            } else if (t.getOwnerId() == null) {
+                act = "Phân công thành viên tiếp nhận";
+            } else {
+                act = "Theo sát tiến độ và hỗ trợ khi cần";
+            }
+            priorityTable.add(Map.of(
+                    "taskCode", code,
+                    "title", t.getTitle(),
+                    "status", stVi,
+                    "priority", prVi,
+                    "action", act
+            ));
+        }
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("metrics", metricsMap);
+        payload.put("summaryNote", summaryNote);
+        payload.put("criticalRisks", criticalRisks);
+        payload.put("bottlenecks", bottlenecks);
+        payload.put("actionPlan", actionPlan);
+        payload.put("priorityTable", priorityTable);
+        return payload;
+    }
+
+    private Map<Long, String> buildSpaceTaskCodeMap(List<TaskDto> allTasks) {
+        Map<Long, String> map = new HashMap<>();
+        List<TaskDto> sorted = new ArrayList<>(allTasks);
+        sorted.sort(Comparator.comparingLong(TaskDto::getId));
+        for (int i = 0; i < sorted.size(); i++) {
+            map.put(sorted.get(i).getId(), "Task-" + (i + 1));
+        }
+        return map;
+    }
+
+    private Set<Long> extractFutureSprintIds(List<Map<String, Object>> sprints) {
+        Set<Long> futureIds = new HashSet<>();
+        if (sprints == null) return futureIds;
+        for (Map<String, Object> sp : sprints) {
+            Object statusObj = sp.get("status");
+            Object idObj = sp.get("id");
+            if (statusObj != null && "FUTURE".equalsIgnoreCase(statusObj.toString()) && idObj != null) {
+                try {
+                    futureIds.add(Long.parseLong(idObj.toString()));
+                } catch (Exception ignored) {}
+            }
+        }
+        return futureIds;
+    }
+
+    private String findActiveSprintName(List<Map<String, Object>> sprints) {
+        if (sprints == null) return null;
+        for (Map<String, Object> sp : sprints) {
+            Object statusObj = sp.get("status");
+            if (statusObj != null && "ACTIVE".equalsIgnoreCase(statusObj.toString()) && sp.get("name") != null) {
+                return sp.get("name").toString();
+            }
+        }
+        return null;
+    }
+
+    private String translateStatusVi(String status) {
+        if (status == null) return "Cần làm";
+        return switch (status.trim().toUpperCase()) {
+            case "DONE" -> "Đã hoàn thành";
+            case "IN_REVIEW", "REVIEW" -> "Chờ duyệt";
+            case "IN_PROGRESS" -> "Đang thực hiện";
+            default -> "Cần làm";
+        };
+    }
+
+    private String translatePriorityVi(String priority) {
+        if (priority == null) return "Trung bình";
+        return switch (priority.trim().toUpperCase()) {
+            case "URGENT" -> "Khẩn cấp";
+            case "HIGH" -> "Cao";
+            case "MEDIUM" -> "Trung bình";
+            case "LOW" -> "Thấp";
+            default -> priority;
+        };
+    }
+
+    private String computeTasksFingerprint(List<TaskDto> tasks, List<Map<String, Object>> sprints, int extraCount) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("e:").append(extraCount).append("|");
+        if (sprints != null) {
+            for (Map<String, Object> sp : sprints) {
+                sb.append(sp.get("id")).append(":").append(sp.get("status")).append(",");
+            }
+        }
+        sb.append("|");
+        tasks.stream()
+                .sorted(Comparator.comparingLong(TaskDto::getId))
+                .forEach(t -> sb.append(t.getId()).append(":")
+                        .append(t.getStatus()).append(":")
+                        .append(t.getPriority()).append(":")
+                        .append(t.getOwnerId()).append(":")
+                        .append(t.getSprintId()).append(":")
+                        .append(t.getDueDate() != null ? t.getDueDate().toLocalDate() : "").append(";"));
+        return Integer.toHexString(sb.toString().hashCode());
+    }
+
+    private String stripJsonFence(String raw) {
+        String cleaned = raw.trim();
+        if (cleaned.startsWith("```json")) cleaned = cleaned.substring(7);
+        else if (cleaned.startsWith("```")) cleaned = cleaned.substring(3);
+        if (cleaned.endsWith("```")) cleaned = cleaned.substring(0, cleaned.length() - 3);
+        return cleaned.trim();
     }
 
     @Override
@@ -1029,34 +1540,81 @@ public class AiServiceImpl implements AiService {
     @Override
     @Transactional
     public SynthesizedReportResponse synthesizeWeeklyProgressReport(long spaceId, Long sprintId) {
-        SpaceDto space = null;
-        List<TaskDto> allTasks = new ArrayList<>();
-        List<Map<String, Object>> notes = new ArrayList<>();
-        List<Map<String, Object>> logs = new ArrayList<>();
-        List<Map<String, Object>> members = new ArrayList<>();
-        List<Map<String, Object>> sprints = new ArrayList<>();
+        // Fetch all 6 data sources IN PARALLEL instead of 6 sequential calls
+        CompletableFuture<SpaceDto> spFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                ApiResponse<SpaceDto> r = workspaceClient.getSpaceById(spaceId);
+                return r != null ? r.getData() : null;
+            } catch (Exception e) {
+                log.warn("Error fetching space {}: {}", spaceId, e.getMessage());
+                return null;
+            }
+        });
+        CompletableFuture<List<TaskDto>> tFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                ApiResponse<List<TaskDto>> r = workspaceClient.getTasksBySpace(spaceId);
+                return r != null && r.getData() != null ? r.getData() : new ArrayList<>();
+            } catch (Exception e) {
+                log.warn("Error fetching tasks for space {}: {}", spaceId, e.getMessage());
+                return new ArrayList<>();
+            }
+        });
+        CompletableFuture<List<Map<String, Object>>> nFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                ApiResponse<List<Map<String, Object>>> r = workspaceClient.getNotesBySpaceId(spaceId);
+                return r != null && r.getData() != null ? r.getData() : new ArrayList<>();
+            } catch (Exception e) {
+                log.warn("Error fetching notes for space {}: {}", spaceId, e.getMessage());
+                return new ArrayList<>();
+            }
+        });
+        CompletableFuture<List<Map<String, Object>>> lFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                ApiResponse<List<Map<String, Object>>> r = workspaceClient.getLogsBySpaceId(spaceId);
+                return r != null && r.getData() != null ? r.getData() : new ArrayList<>();
+            } catch (Exception e) {
+                log.warn("Error fetching logs for space {}: {}", spaceId, e.getMessage());
+                return new ArrayList<>();
+            }
+        });
+        CompletableFuture<List<Map<String, Object>>> mFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                ApiResponse<List<Map<String, Object>>> r = workspaceClient.getSpaceMembers(spaceId);
+                return r != null && r.getData() != null ? r.getData() : new ArrayList<>();
+            } catch (Exception e) {
+                log.warn("Error fetching members for space {}: {}", spaceId, e.getMessage());
+                return new ArrayList<>();
+            }
+        });
+        CompletableFuture<List<Map<String, Object>>> sFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                ApiResponse<List<Map<String, Object>>> r = workspaceClient.getSprintsBySpace(spaceId);
+                return r != null && r.getData() != null ? r.getData() : new ArrayList<>();
+            } catch (Exception e) {
+                log.warn("Error fetching sprints for space {}: {}", spaceId, e.getMessage());
+                return new ArrayList<>();
+            }
+        });
 
-        try {
-            ApiResponse<SpaceDto> spResp = workspaceClient.getSpaceById(spaceId);
-            if (spResp != null && spResp.getData() != null) space = spResp.getData();
+        CompletableFuture.allOf(spFuture, tFuture, nFuture, lFuture, mFuture, sFuture).join();
 
-            ApiResponse<List<TaskDto>> tResp = workspaceClient.getTasksBySpace(spaceId);
-            if (tResp != null && tResp.getData() != null) allTasks = tResp.getData();
+        SpaceDto space = spFuture.join();
+        List<TaskDto> allTasks = tFuture.join();
+        List<Map<String, Object>> notes = nFuture.join();
+        List<Map<String, Object>> logs = lFuture.join();
+        List<Map<String, Object>> members = mFuture.join();
+        List<Map<String, Object>> sprints = sFuture.join();
 
-            ApiResponse<List<Map<String, Object>>> nResp = workspaceClient.getNotesBySpaceId(spaceId);
-            if (nResp != null && nResp.getData() != null) notes = nResp.getData();
-
-            ApiResponse<List<Map<String, Object>>> lResp = workspaceClient.getLogsBySpaceId(spaceId);
-            if (lResp != null && lResp.getData() != null) logs = lResp.getData();
-
-            ApiResponse<List<Map<String, Object>>> mResp = workspaceClient.getSpaceMembers(spaceId);
-            if (mResp != null && mResp.getData() != null) members = mResp.getData();
-
-            ApiResponse<List<Map<String, Object>>> sResp = workspaceClient.getSprintsBySpace(spaceId);
-            if (sResp != null && sResp.getData() != null) sprints = sResp.getData();
-        } catch (Exception e) {
-            log.warn("Error fetching data for Information Synthesizer: {}", e.getMessage());
+        String cacheKey = spaceId + ":" + (sprintId != null ? sprintId : "ALL");
+        String fingerprint = computeTasksFingerprint(allTasks, sprints, notes.size());
+        CachedValue<SynthesizedReportResponse> cachedRep = weeklyReportCache.get(cacheKey);
+        if (cachedRep != null && cachedRep.fingerprint().equals(fingerprint) && Instant.now().isBefore(cachedRep.expiresAt())) {
+            log.info("Weekly synthesized report cache HIT for {} (0 tokens used)", cacheKey);
+            return cachedRep.value();
         }
+
+        Map<Long, String> taskCodeMap = buildSpaceTaskCodeMap(allTasks);
+        Set<Long> futureSprintIds = extractFutureSprintIds(sprints);
 
         List<TaskDto> targetTasks = allTasks;
         String sprintName = "Toàn bộ không gian làm việc";
@@ -1077,56 +1635,81 @@ public class AiServiceImpl implements AiService {
         int done = (int) targetTasks.stream().filter(t -> "DONE".equalsIgnoreCase(t.getStatus())).count();
         int inReview = (int) targetTasks.stream().filter(t -> "IN_REVIEW".equalsIgnoreCase(t.getStatus()) || "REVIEW".equalsIgnoreCase(t.getStatus())).count();
         int inProgress = (int) targetTasks.stream().filter(t -> "IN_PROGRESS".equalsIgnoreCase(t.getStatus())).count();
-        int todo = (int) targetTasks.stream().filter(t -> "TODO".equalsIgnoreCase(t.getStatus())).count();
+        int todo = Math.max(0, total - done - inReview - inProgress);
         java.time.LocalDateTime now = java.time.LocalDateTime.now();
-        int overdue = (int) targetTasks.stream().filter(t -> !"DONE".equalsIgnoreCase(t.getStatus()) && t.getDueDate() != null && t.getDueDate().isBefore(now)).count();
+        boolean excludeFuture = (sprintId == null || sprintId <= 0);
+        int overdue = (int) targetTasks.stream()
+                .filter(t -> !"DONE".equalsIgnoreCase(t.getStatus()))
+                .filter(t -> !excludeFuture || t.getSprintId() == null || !futureSprintIds.contains(t.getSprintId()))
+                .filter(t -> t.getDueDate() != null && t.getDueDate().isBefore(now))
+                .count();
         int completionRate = total > 0 ? Math.round((done * 100.0f) / total) : 0;
 
         String spaceName = space != null ? space.getName() : "Không gian #" + spaceId;
         String generatedAt = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"));
 
         SynthesizedReportResponse report = buildDeterministicReport(spaceId, spaceName, sprintId, sprintName, generatedAt,
-                total, done, inReview, inProgress, todo, overdue, completionRate, targetTasks, notes, logs, members);
+                total, done, inReview, inProgress, todo, overdue, completionRate, targetTasks, notes, logs, members,
+                taskCodeMap, excludeFuture ? futureSprintIds : Collections.emptySet());
 
         try {
             String systemPrompt = """
-                Bạn là Information Synthesizer Agent (Tác tử tổng hợp thông tin tiến độ dự án) trong hệ thống IUH-PROGA.
-                Nhiệm vụ của bạn là đọc toàn bộ danh sách công việc, bình luận trao đổi và nhật ký thay đổi trạng thái,
-                sau đó tổng hợp thành báo cáo tiến độ tuần logic, súc tích, ngắn gọn, dễ hiểu để PM nhìn vào là thấy ngay hiện trạng.
-                
+                Bạn là Information Synthesizer Agent trong hệ thống IUH-PROGA.
+                Nhiệm vụ của bạn là đọc danh sách công việc, bình luận trao đổi và nhật ký trạng thái để tổng hợp báo cáo tiến độ súc tích, rõ ràng, dễ hiểu cho Quản lý dự án.
                 QUY TẮC CỐT LÕI:
-                1. Trực quan, ngắn gọn, gạch đầu dòng rõ ràng, không viết văn xuôi dài dòng.
-                2. Tuyệt đối KHÔNG viết chèn từ tiếng Anh trong dấu ngoặc đơn rườm rà (ví dụ KHÔNG viết "Đã xong (DONE)", "Cần làm (TODO)", "Điểm nghẽn (Bottlenecks)"). Chỉ dùng tiếng Việt tự nhiên hoặc nếu là thuật ngữ kỹ thuật thì để nguyên tiếng Anh chuẩn (như Sprint, Backlog, Kanban, API, Redis).
-                3. Báo cáo gồm đúng 3 phần:
-                   - Phần 1: Các công việc đã hoàn thành nổi bật.
-                   - Phần 2: Những vướng mắc kỹ thuật đang tồn đọng (trích xuất từ bình luận và nhật ký).
-                   - Phần 3: Kế hoạch thực hiện tiếp theo của từng thành viên.
-                4. Trả về đúng định dạng JSON thuần túy theo schema bên dưới, không kèm markdown code block thừa.
+                1. 100% tiếng Việt tự nhiên, không chèn từ tiếng Anh trong ngoặc đơn và không dùng mã trạng thái tiếng Anh (TODO, IN_PROGRESS, IN_REVIEW, DONE, URGENT, HIGH).
+                2. Không dùng ký tự markdown thừa (*, **, #, `) trong nội dung chuỗi JSON.
+                3. Chỉ báo cáo vướng mắc cụ thể, có căn cứ thực tế theo mã công việc Task-X (không lặp lại câu chung chung giữa các mục).
+                4. Trả về đúng JSON thuần túy theo schema bên dưới.
                 """;
 
             StringBuilder sb = new StringBuilder();
             sb.append("Dự án: ").append(spaceName).append(" | Chu kỳ: ").append(sprintName).append("\n");
-            sb.append("Số liệu: Tổng ").append(total).append(", Đã xong ").append(done)
-              .append(", Chờ duyệt ").append(inReview).append(", Đang làm ").append(inProgress)
+            sb.append("Số liệu: Tổng ").append(total).append(", Đã hoàn thành ").append(done)
+              .append(", Chờ duyệt ").append(inReview).append(", Đang thực hiện ").append(inProgress)
               .append(", Cần làm ").append(todo).append(", Trễ hạn ").append(overdue).append("\n\n");
 
-            sb.append("DANH SÁCH CÔNG VIỆC:\n");
-            for (TaskDto t : targetTasks) {
-                sb.append(String.format("- Task-%d: %s | Trạng thái: %s | Ưu tiên: %s | Phụ trách ID: %s\n",
-                        t.getId(), t.getTitle(), t.getStatus(), t.getPriority(), t.getOwnerId()));
-            }
+            sb.append("CÔNG VIỆC ĐANG MỞ & CẦN CHÚ Ý:\n");
+            targetTasks.stream()
+                    .filter(t -> !"DONE".equalsIgnoreCase(t.getStatus()))
+                    .filter(t -> !excludeFuture || t.getSprintId() == null || !futureSprintIds.contains(t.getSprintId()))
+                    .sorted((a, b) -> Integer.compare(computeRiskScore(b, now), computeRiskScore(a, now)))
+                    .limit(14)
+                    .forEach(t -> {
+                        String code = taskCodeMap.getOrDefault(t.getId(), "Task-" + t.getId());
+                        String due = t.getDueDate() != null ? t.getDueDate().toLocalDate().toString() : "Chưa đặt";
+                        boolean late = t.getDueDate() != null && t.getDueDate().isBefore(now);
+                        sb.append(String.format("- %s: %s | %s | Ưu tiên: %s | Hạn: %s%s\n",
+                                code, t.getTitle(), translateStatusVi(t.getStatus()), translatePriorityVi(t.getPriority()),
+                                due, late ? " [Trễ hạn]" : ""));
+                    });
+
+            sb.append("\nCÔNG VIỆC ĐÃ HOÀN THÀNH TIÊU BIỂU:\n");
+            targetTasks.stream()
+                    .filter(t -> "DONE".equalsIgnoreCase(t.getStatus()))
+                    .limit(5)
+                    .forEach(t -> sb.append(String.format("- %s: %s\n", taskCodeMap.getOrDefault(t.getId(), "Task-" + t.getId()), t.getTitle())));
 
             if (!notes.isEmpty()) {
                 sb.append("\nBÌNH LUẬN & THẢO LUẬN GẦN ĐÂY:\n");
-                for (int i = 0; i < Math.min(notes.size(), 15); i++) {
+                for (int i = 0; i < Math.min(notes.size(), 10); i++) {
                     Map<String, Object> n = notes.get(i);
-                    sb.append(String.format("- Task #%s: %s\n", n.get("taskId"), n.get("noteContent")));
+                    String txt = n.get("noteContent") != null ? n.get("noteContent").toString() : "";
+                    if (txt.length() > 180) txt = txt.substring(0, 180) + "...";
+                    String tCode = "Task";
+                    if (n.get("taskId") != null) {
+                        try {
+                            long tid = Long.parseLong(n.get("taskId").toString());
+                            tCode = taskCodeMap.getOrDefault(tid, "Task-" + tid);
+                        } catch (Exception ignored) {}
+                    }
+                    sb.append(String.format("- %s: %s\n", tCode, txt));
                 }
             }
 
             if (!logs.isEmpty()) {
                 sb.append("\nNHẬT KÝ HOẠT ĐỘNG GẦN ĐÂY:\n");
-                for (int i = 0; i < Math.min(logs.size(), 15); i++) {
+                for (int i = 0; i < Math.min(logs.size(), 8); i++) {
                     Map<String, Object> l = logs.get(i);
                     sb.append(String.format("- %s\n", l.get("logMessage")));
                 }
@@ -1134,26 +1717,23 @@ public class AiServiceImpl implements AiService {
 
             sb.append("""
                 
-                Hãy phân tích và trả về JSON có cấu trúc sau:
+                Hãy tổng hợp chuyên sâu (không lặp lại số liệu thô đơn thuần) và trả về JSON thuần:
                 {
-                  "summary": "1-2 câu ngắn gọn đánh giá tổng thể tiến độ",
+                  "summary": "2-3 câu đánh giá quản trị sắc nét về tiến độ hiện tại, điểm sáng hoàn thành và rủi ro cần lưu tâm nhất",
                   "technicalImpediments": [
-                    { "taskCode": "Task-XX", "taskTitle": "...", "severity": "Khẩn cấp/Cao/Trung bình", "issueDescription": "Mô tả vướng mắc kỹ thuật từ bình luận/nhật ký", "source": "Bình luận trao đổi", "suggestedFix": "Gợi ý khắc phục" }
+                    { "taskCode": "Task-X", "taskTitle": "...", "severity": "Khẩn cấp | Cao | Trung bình", "issueDescription": "Nguyên nhân cụ thể rút ra từ bình luận, hạn chót hoặc trạng thái thực tế", "source": "Bình luận trao đổi | Nhật ký hạn chót | Trạng thái Kanban", "suggestedFix": "Giải pháp xử lý cụ thể cho đúng công việc này" }
                   ],
                   "pmRecommendations": [
-                    "Đề xuất hành động 1",
-                    "Đề xuất hành động 2"
+                    "Hành động ưu tiên 1 gắn mã Task-X cụ thể",
+                    "Hành động ưu tiên 2",
+                    "Hành động ưu tiên 3"
                   ]
                 }
                 """);
 
-            String raw = callAiModelJson(systemPrompt, sb.toString());
+            String raw = callAiModelJsonFast(systemPrompt, sb.toString(), 1600);
             if (raw != null && !raw.isBlank()) {
-                String cleaned = raw.trim();
-                if (cleaned.startsWith("```json")) cleaned = cleaned.substring(7);
-                else if (cleaned.startsWith("```")) cleaned = cleaned.substring(3);
-                if (cleaned.endsWith("```")) cleaned = cleaned.substring(0, cleaned.length() - 3);
-                cleaned = cleaned.trim();
+                String cleaned = stripJsonFence(raw);
 
                 Map<String, Object> aiMap = objectMapper.readValue(cleaned, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});
                 if (aiMap.containsKey("summary") && aiMap.get("summary") != null) {
@@ -1183,6 +1763,8 @@ public class AiServiceImpl implements AiService {
             log.info("AI call enriched or fell back to deterministic synthesis: {}", e.getMessage());
         }
 
+        weeklyReportCache.put(cacheKey, new CachedValue<>(fingerprint, report, Instant.now().plusSeconds(AI_SNAPSHOT_CACHE_TTL_SECONDS)));
+
         try {
             AiThreadResponse thread = getOrCreateThread(spaceId, AgentType.INFORMATION_SYNTHESIZER);
             messageRepository.save(AiChatMessage.builder()
@@ -1206,7 +1788,7 @@ public class AiServiceImpl implements AiService {
             long spaceId, String spaceName, Long sprintId, String sprintName, String generatedAt,
             int total, int done, int inReview, int inProgress, int todo, int overdue, int completionRate,
             List<TaskDto> tasks, List<Map<String, Object>> notes, List<Map<String, Object>> logs,
-            List<Map<String, Object>> members) {
+            List<Map<String, Object>> members, Map<Long, String> taskCodeMap, Set<Long> excludedFutureSprintIds) {
 
         List<SynthesizedReportResponse.CompletedTaskItem> completedList = new ArrayList<>();
         tasks.stream()
@@ -1217,7 +1799,7 @@ public class AiServiceImpl implements AiService {
                             ? t.getDueDate().format(java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy"))
                             : "Hoàn tất";
                     completedList.add(SynthesizedReportResponse.CompletedTaskItem.builder()
-                            .taskCode("Task-" + t.getId())
+                            .taskCode(taskCodeMap.getOrDefault(t.getId(), "Task-" + t.getId()))
                             .title(t.getTitle())
                             .assigneeName(resolveMemberName(t.getOwnerId(), members))
                             .completedDate(dateStr)
@@ -1233,7 +1815,15 @@ public class AiServiceImpl implements AiService {
             if (lower.contains("lỗi") || lower.contains("bug") || lower.contains("vướng") || lower.contains("chậm") ||
                 lower.contains("kẹt") || lower.contains("api") || lower.contains("caching") || lower.contains("websocket")) {
                 Object taskIdObj = note.get("taskId");
-                String taskCode = taskIdObj != null ? "Task-" + taskIdObj : "Task";
+                String taskCode = "Task";
+                if (taskIdObj != null) {
+                    try {
+                        long tid = Long.parseLong(taskIdObj.toString());
+                        taskCode = taskCodeMap.getOrDefault(tid, "Task-" + tid);
+                    } catch (Exception ignored) {
+                        taskCode = "Task-" + taskIdObj;
+                    }
+                }
                 String title = note.get("taskTitle") != null ? note.get("taskTitle").toString() : "Vướng mắc kỹ thuật";
                 impediments.add(SynthesizedReportResponse.TechnicalImpedimentItem.builder()
                         .taskCode(taskCode)
@@ -1241,7 +1831,7 @@ public class AiServiceImpl implements AiService {
                         .severity(lower.contains("lỗi") || lower.contains("bug") ? "Khẩn cấp" : "Cao")
                         .issueDescription(content)
                         .source("Bình luận trao đổi")
-                        .suggestedFix("Tổ chức trao đổi kỹ thuật hoặc xin ý kiến Trợ lý kiến trúc")
+                        .suggestedFix("Trao đổi trực tiếp trên thẻ công việc để tháo gỡ sớm lỗi kỹ thuật")
                         .build());
                 if (impediments.size() >= 4) break;
             }
@@ -1249,15 +1839,18 @@ public class AiServiceImpl implements AiService {
 
         if (impediments.size() < 3) {
             java.time.LocalDateTime now = java.time.LocalDateTime.now();
+            java.time.format.DateTimeFormatter df = java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy");
             for (TaskDto t : tasks) {
+                if (t.getSprintId() != null && excludedFutureSprintIds.contains(t.getSprintId())) continue;
                 if (!"DONE".equalsIgnoreCase(t.getStatus()) && t.getDueDate() != null && t.getDueDate().isBefore(now)) {
+                    long daysLate = Math.max(1, java.time.temporal.ChronoUnit.DAYS.between(t.getDueDate().toLocalDate(), now.toLocalDate()));
                     impediments.add(SynthesizedReportResponse.TechnicalImpedimentItem.builder()
-                            .taskCode("Task-" + t.getId())
+                            .taskCode(taskCodeMap.getOrDefault(t.getId(), "Task-" + t.getId()))
                             .taskTitle(t.getTitle())
-                            .severity("Cao")
-                            .issueDescription("Công việc đã vượt quá thời hạn cam kết nhưng chưa hoàn thành")
+                            .severity(daysLate >= 3 ? "Khẩn cấp" : "Cao")
+                            .issueDescription("Quá hạn " + daysLate + " ngày (hạn " + t.getDueDate().format(df) + "), hiện ở trạng thái " + translateStatusVi(t.getStatus()))
                             .source("Nhật ký hạn chót")
-                            .suggestedFix("Ưu tiên tập trung xử lý hoặc phân bổ thêm nhân sự hỗ trợ")
+                            .suggestedFix("Rà soát tiến độ với " + resolveMemberName(t.getOwnerId(), members) + " và điều chỉnh hạn hoặc phân bổ hỗ trợ")
                             .build());
                     if (impediments.size() >= 4) break;
                 }
@@ -1271,7 +1864,7 @@ public class AiServiceImpl implements AiService {
                     .severity("Trung bình")
                     .issueDescription("Thành viên đã bàn giao và đang chờ Quản lý dự án phê duyệt hoàn thành")
                     .source("Trạng thái Kanban")
-                    .suggestedFix("Kiểm tra kết quả và bấm duyệt để công việc chính thức sang Đã xong")
+                    .suggestedFix("Kiểm tra kết quả và bấm duyệt để công việc chính thức sang Đã hoàn thành")
                     .build());
         }
 
@@ -1307,13 +1900,13 @@ public class AiServiceImpl implements AiService {
                 String currentTask = mTasks.stream()
                         .filter(t -> "IN_PROGRESS".equalsIgnoreCase(t.getStatus()) || "IN_REVIEW".equalsIgnoreCase(t.getStatus()) || "REVIEW".equalsIgnoreCase(t.getStatus()))
                         .findFirst()
-                        .map(t -> "Task-" + t.getId() + ": " + t.getTitle())
+                        .map(t -> taskCodeMap.getOrDefault(t.getId(), "Task-" + t.getId()) + ": " + t.getTitle())
                         .orElse("Chưa có việc đang làm");
 
                 String nextTask = mTasks.stream()
                         .filter(t -> "TODO".equalsIgnoreCase(t.getStatus()))
                         .findFirst()
-                        .map(t -> "Task-" + t.getId() + ": " + t.getTitle())
+                        .map(t -> taskCodeMap.getOrDefault(t.getId(), "Task-" + t.getId()) + ": " + t.getTitle())
                         .orElse("Sẵn sàng nhận thêm việc mới");
 
                 String workload = mProgress > 2 ? "Quá tải" : mProgress >= 1 ? "Ổn định" : "Sẵn sàng nhận việc";
@@ -1403,11 +1996,15 @@ public class AiServiceImpl implements AiService {
 
 
     private String callAiModel(String systemPrompt, String userPrompt) {
-        return invokeGemini(systemPrompt, userPrompt, false);
+        return invokeGemini(systemPrompt, userPrompt, false, 8192);
     }
 
     private String callAiModelJson(String systemPrompt, String userPrompt) {
-        return invokeGemini(systemPrompt, userPrompt, true);
+        return invokeGemini(systemPrompt, userPrompt, true, 8192);
+    }
+
+    private String callAiModelJsonFast(String systemPrompt, String userPrompt, int maxOutputTokens) {
+        return invokeGemini(systemPrompt, userPrompt, true, maxOutputTokens);
     }
 
     @Override
@@ -1423,7 +2020,8 @@ public class AiServiceImpl implements AiService {
         String reply = invokeGemini(
                 "Return valid JSON: {\"status\": \"OK\"}",
                 "ping",
-                true
+                true,
+                256
         );
         boolean isLive = reply != null && reply.contains("OK");
         result.put("liveGeminiConnected", isLive);
@@ -1434,7 +2032,7 @@ public class AiServiceImpl implements AiService {
         return result;
     }
 
-    private String invokeGemini(String systemPrompt, String userPrompt, boolean jsonMode) {
+    private String invokeGemini(String systemPrompt, String userPrompt, boolean jsonMode, int maxOutputTokens) {
         String apiKey = geminiApiKey != null ? geminiApiKey.trim() : "";
         boolean hasValidKey = !apiKey.isEmpty() && !apiKey.startsWith("your_") && !apiKey.equals("demo_key");
 
@@ -1450,18 +2048,17 @@ public class AiServiceImpl implements AiService {
         // FAST PATH: Immediately use cached winning (endpoint, model) pair with ZERO probing
         if (cachedEndpointTemplate != null && cachedModelName != null) {
             GeminiCallResult fastRes = callNativeGeminiApi(
-                    cachedEndpointTemplate, cachedModelName, apiKey, systemPrompt, userPrompt, jsonMode, true, 25);
+                    cachedEndpointTemplate, cachedModelName, apiKey, systemPrompt, userPrompt,
+                    jsonMode, true, maxOutputTokens, 25);
             if (fastRes.text != null && !fastRes.text.isBlank()) {
                 return fastRes.text;
             }
-            // Clear cache if endpoint/model became invalid or rate-limited
             if (fastRes.status == 401 || fastRes.status == 403 || fastRes.status == 404) {
                 cachedEndpointTemplate = null;
                 cachedModelName = null;
             }
         }
 
-        // Endpoint priority: AQ. keys are Vertex AI Express Mode keys; AIza keys are Google AI Studio keys
         List<String> endpointsToTry = List.of(AI_STUDIO_ENDPOINT, VERTEX_EXPRESS_ENDPOINT);
 
         List<String> modelsToTry = new ArrayList<>();
@@ -1488,7 +2085,8 @@ public class AiServiceImpl implements AiService {
 
                 int remainingSec = (int) Math.max(8, Math.min(25, (hardDeadlineMs - elapsed) / 1000));
                 GeminiCallResult res = callNativeGeminiApi(
-                        endpointTemplate, modelName, apiKey, systemPrompt, userPrompt, jsonMode, true, remainingSec);
+                        endpointTemplate, modelName, apiKey, systemPrompt, userPrompt,
+                        jsonMode, true, maxOutputTokens, remainingSec);
 
                 if (res.text != null && !res.text.isBlank()) {
                     cachedEndpointTemplate = endpointTemplate;
@@ -1518,13 +2116,14 @@ public class AiServiceImpl implements AiService {
             String userPrompt,
             boolean jsonMode,
             boolean disableThinking,
+            int maxOutputTokens,
             int timeoutSeconds) {
         long start = System.currentTimeMillis();
         String endpoint = String.format(endpointTemplate, modelName);
         try {
             Map<String, Object> generationConfig = new LinkedHashMap<>();
             generationConfig.put("temperature", 0.2);
-            generationConfig.put("maxOutputTokens", 8192);
+            generationConfig.put("maxOutputTokens", maxOutputTokens > 0 ? maxOutputTokens : 8192);
             if (jsonMode) {
                 generationConfig.put("responseMimeType", "application/json");
             }
@@ -1572,8 +2171,8 @@ public class AiServiceImpl implements AiService {
                                 String extracted = textOut.toString().trim();
                                 if (!extracted.isEmpty()) {
                                     lastGeminiDiagnostic = String.format("OK [%s] in %d ms", modelName, elapsed);
-                                    log.info("Gemini [{} @ {}] succeeded in {} ms (jsonMode={})",
-                                            modelName, endpoint.contains("aiplatform") ? "VertexExpress" : "AIStudio", elapsed, jsonMode);
+                                    log.info("Gemini [{} @ {}] succeeded in {} ms (jsonMode={}, maxOut={})",
+                                            modelName, endpoint.contains("aiplatform") ? "VertexExpress" : "AIStudio", elapsed, jsonMode, maxOutputTokens);
                                     return new GeminiCallResult(status, extracted);
                                 }
                             }
@@ -1595,7 +2194,7 @@ public class AiServiceImpl implements AiService {
             // Self-heal: if this model/endpoint does not support thinkingConfig, retry immediately without it
             if (status == 400 && disableThinking && errSnippet != null
                     && (errSnippet.contains("thinkingConfig") || errSnippet.contains("thinkingBudget") || errSnippet.contains("Unknown name"))) {
-                return callNativeGeminiApi(endpointTemplate, modelName, apiKey, systemPrompt, userPrompt, jsonMode, false, Math.max(10, timeoutSeconds - 5));
+                return callNativeGeminiApi(endpointTemplate, modelName, apiKey, systemPrompt, userPrompt, jsonMode, false, maxOutputTokens, Math.max(8, timeoutSeconds - 4));
             }
             return new GeminiCallResult(status, null);
         } catch (Exception e) {
@@ -2037,15 +2636,201 @@ public class AiServiceImpl implements AiService {
         }
     }
 
+    private String normalizeSprintName(String rawSprint) {
+        if (rawSprint == null || rawSprint.isBlank()) return "Sprint 1";
+        // Strip parenthesized duration tokens like "(7 ngày)", "(14 ngày)", "(Tuần 1 - 7 ngày)", "(2 tuần)", "(1w)"
+        String cleaned = rawSprint
+                .replaceAll("\\s*\\([^)]*(?:ngày|tuần|days?|weeks?|\\d+w)\\s*\\)", "")
+                .replaceAll("\\s*\\[\\s*Thời lượng:[^\\]]*\\]", "")
+                .replaceAll("\\s*:\\s*$", "")
+                .replaceAll("\\s{2,}", " ")
+                .trim();
+        return cleaned.isEmpty() ? "Sprint 1" : cleaned;
+    }
+
+    private String buildStage1ClarificationFallback(String requirementText) {
+        return "Tôi đã tiếp nhận yêu cầu dự án của bạn. Để lập Bản kế hoạch Sprint sơ bộ bám sát thực tế và đúng chuẩn Agile Scrum, bạn vui lòng chọn nhanh các tiêu chí sau:\n\n"
+                + "1. Phương pháp quản lý và nhịp độ Sprint mong muốn?\n"
+                + "• Option A: Agile/Scrum Sprint 1 tuần (7 ngày) - bàn giao nhanh và linh hoạt\n"
+                + "• Option B: Agile/Scrum Sprint 2 tuần (14 ngày) - phù hợp module kỹ thuật chuyên sâu\n"
+                + "• Option C: Kanban theo luồng công việc ưu tiên\n\n"
+                + "2. Quy mô đội ngũ và thời gian triển khai dự kiến?\n"
+                + "• Option A: Nhóm 2 người (1 Backend/DevOps + 1 Frontend), triển khai trong 4 - 6 tuần\n"
+                + "• Option B: Nhóm 3 - 4 người chuyên biệt (BA/BE/FE/QA), triển khai trong 6 - 8 tuần\n\n"
+                + "3. Hạ tầng triển khai và ngân sách dự kiến?\n"
+                + "• Option A: Tối ưu chi phí bằng Cloud Free-Tier (Vercel + Azure/Docker)\n"
+                + "• Option B: Triển khai Server nội bộ / Docker Local";
+    }
+
+    @SuppressWarnings("unchecked")
+    private String buildStage2DemoPlanFallback(String suggestedSpaceName, Map<String, Object> matchedRagSample) {
+        String projName = (suggestedSpaceName != null && !suggestedSpaceName.isBlank())
+                ? suggestedSpaceName
+                : (matchedRagSample != null && matchedRagSample.get("title") != null
+                        ? matchedRagSample.get("title").toString()
+                        : "Hệ thống Phần mềm Quản lý Dự án");
+
+        if (matchedRagSample != null && matchedRagSample.get("tasks") instanceof List<?> rawList && !rawList.isEmpty()) {
+            Map<String, List<String>> sprintGroups = new LinkedHashMap<>();
+            for (Object itemObj : rawList) {
+                if (itemObj instanceof Map<?, ?> m) {
+                    String sp = normalizeSprintName(asSafeString(m.get("sprint"), "Sprint 1"));
+                    String title = asSafeString(m.get("title"), "");
+                    if (!title.isEmpty()) {
+                        sprintGroups.computeIfAbsent(sp, k -> new ArrayList<>()).add(title);
+                    }
+                }
+            }
+            if (!sprintGroups.isEmpty()) {
+                StringBuilder sb = new StringBuilder();
+                sb.append("**Tên Dự Án Gợi Ý**: ").append(projName).append("\n");
+                sb.append("**Quy Mô Dự Kiến**: ").append(sprintGroups.size())
+                  .append(" Sprint (Mặc định 1 tuần/Sprint, linh hoạt theo độ phức tạp) phân bổ cân đối cho đội ngũ.\n");
+                sb.append("**Căn Cứ Tiêu Chuẩn**: Scrum Guide 2020 & IEEE Std 12207\n");
+                sb.append("**Lộ Trình Các Sprints Dự Kiến**:\n");
+                int idx = 1;
+                for (Map.Entry<String, List<String>> entry : sprintGroups.entrySet()) {
+                    String spKey = entry.getKey();
+                    String scope = spKey.contains(":") ? spKey.substring(spKey.indexOf(":") + 1).trim() : "Triển khai các hạng mục trọng tâm";
+                    sb.append(String.format("- Sprint %d (Tuần %d - 7 ngày): %s\n", idx, idx, scope));
+                    for (String tTitle : entry.getValue()) {
+                        sb.append("  + Task: ").append(tTitle).append("\n");
+                    }
+                    idx++;
+                }
+                sb.append("\n**Xác Nhận Kế Hoạch**:\n");
+                sb.append("Bạn có đồng ý với khung kế hoạch dự kiến này không? Bạn có thể bấm nút duyệt ngay bên dưới hoặc yêu cầu điều chỉnh thêm.");
+                return sb.toString();
+            }
+        }
+
+        return "**Tên Dự Án Gợi Ý**: " + projName + "\n"
+                + "**Quy Mô Dự Kiến**: 4 Sprint (Mỗi Sprint 7 ngày) phân bổ cân đối cho đội ngũ.\n"
+                + "**Căn Cứ Tiêu Chuẩn**: Scrum Guide 2020 & IEEE Std 12207\n"
+                + "**Lộ Trình Các Sprints Dự Kiến**:\n"
+                + "- Sprint 1 (Tuần 1 - 7 ngày): Phân tích yêu cầu, Thiết kế CSDL & Xác thực hệ thống\n"
+                + "  + Task: Phân tích đặc tả nghiệp vụ và thiết kế sơ đồ ERD\n"
+                + "  + Task: Khởi tạo kiến trúc Microservices, API Gateway và Eureka\n"
+                + "  + Task: Xây dựng Auth Service với JWT và phân quyền vai trò\n"
+                + "  + Task: Thiết lập giao diện Đăng nhập, Đăng ký và Layout chính\n"
+                + "- Sprint 2 (Tuần 2 - 7 ngày): Xây dựng các Module nghiệp vụ cốt lõi\n"
+                + "  + Task: Phát triển API quản lý nghiệp vụ chính và phân quyền\n"
+                + "  + Task: Xây dựng giao diện thao tác trực quan và kết nối API\n"
+                + "  + Task: Phát triển luồng tìm kiếm, lọc dữ liệu và nhật ký hoạt động\n"
+                + "- Sprint 3 (Tuần 3 - 7 ngày): Tích hợp tính năng nâng cao & Thông báo thời gian thực\n"
+                + "  + Task: Tích hợp thông báo thời gian thực và gửi Email tự động\n"
+                + "  + Task: Xây dựng Dashboard thống kê tiến độ và xuất báo cáo\n"
+                + "  + Task: Tối ưu hiệu năng truy vấn, Caching và bảo mật API\n"
+                + "- Sprint 4 (Tuần 4 - 7 ngày): Kiểm thử hệ thống (QA/Testing/UAT) và Triển khai\n"
+                + "  + Task: Viết kịch bản Test Cases và kiểm thử tích hợp toàn hệ thống\n"
+                + "  + Task: Kiểm thử nghiệm thu UAT và khắc phục lỗi phát sinh\n"
+                + "  + Task: Đóng gói Docker, thiết lập CI/CD và bàn giao tài liệu\n\n"
+                + "**Xác Nhận Kế Hoạch**:\n"
+                + "Bạn có đồng ý với khung kế hoạch dự kiến này không? Bạn có thể bấm nút duyệt ngay bên dưới hoặc yêu cầu điều chỉnh thêm.";
+    }
+
+    /**
+     * Reconstructs exact WBS tasks directly from the user's approved Demo Plan message if Gemini
+     * times out or returns malformed JSON during Stage 3, guaranteeing zero lost tasks during live demos.
+     */
+    private List<TaskDecompositionResponse.DecomposedTaskItem> buildTasksFromApprovedDemoMessage(String approvalText) {
+        List<TaskDecompositionResponse.DecomposedTaskItem> result = new ArrayList<>();
+        if (approvalText == null || approvalText.isBlank()) return result;
+
+        String[] lines = approvalText.split("\\r?\\n");
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (!line.startsWith("-") || !line.toLowerCase().contains("sprint")) continue;
+            int arrowIdx = line.indexOf("->");
+            if (arrowIdx < 0) continue;
+
+            String sprintHeaderPart = line.substring(1, arrowIdx).trim();
+            String scope = "";
+            java.util.regex.Matcher scopeMatcher = java.util.regex.Pattern.compile("\\[Phạm vi:\\s*([^\\]]+)\\]").matcher(sprintHeaderPart);
+            if (scopeMatcher.find()) {
+                scope = scopeMatcher.group(1).trim();
+            }
+            String sprintNumOnly = sprintHeaderPart
+                    .replaceAll("\\[Phạm vi:[^\\]]*\\]", "")
+                    .replaceAll("\\[Thời lượng:[^\\]]*\\]", "");
+            sprintNumOnly = normalizeSprintName(sprintNumOnly);
+            String fullSprintName = (!scope.isEmpty() && !sprintNumOnly.contains(":"))
+                    ? sprintNumOnly + ": " + scope
+                    : sprintNumOnly;
+
+            String tasksPart = line.substring(arrowIdx + 2).trim();
+            int colonIdx = tasksPart.indexOf(":");
+            if (colonIdx > 0 && tasksPart.substring(0, colonIdx).toUpperCase().contains("TASK")) {
+                tasksPart = tasksPart.substring(colonIdx + 1).trim();
+            }
+
+            String[] rawTasks = tasksPart.split("\\|");
+            for (String rt : rawTasks) {
+                String tTitle = rt.trim().replaceFirst("^Task\\s*\\d+(?:\\.\\d+)?\\s*:\\s*", "").trim();
+                if (tTitle.isEmpty()) continue;
+
+                String lower = tTitle.toLowerCase();
+                String role = "Backend Developer";
+                String priority = "MEDIUM";
+                int estDays = 2;
+                int bufDays = 0;
+                String risk = null;
+
+                if (lower.contains("giao diện") || lower.contains("ui") || lower.contains("frontend")
+                        || lower.contains("next.js") || lower.contains("dashboard") || lower.contains("layout")
+                        || lower.contains("kanban")) {
+                    role = "Frontend Developer";
+                } else if (lower.contains("kiểm thử") || lower.contains("test") || lower.contains("uat") || lower.contains("qa")) {
+                    role = "QA Engineer";
+                } else if (lower.contains("docker") || lower.contains("ci/cd") || lower.contains("deploy") || lower.contains("triển khai")) {
+                    role = "DevOps Engineer";
+                } else if (lower.contains("erd") || lower.contains("schema") || lower.contains("csdl") || lower.contains("kiến trúc")) {
+                    role = "System Architect";
+                }
+
+                if (lower.contains("auth") || lower.contains("jwt") || lower.contains("bảo mật")
+                        || lower.contains("thanh toán") || lower.contains("vnpay") || lower.contains("websocket")
+                        || lower.contains("realtime") || lower.contains("csdl") || lower.contains("erd")) {
+                    priority = "HIGH";
+                    estDays = 3;
+                    bufDays = 1;
+                    risk = "Hạng mục kỹ thuật trọng yếu, cần kiểm tra kỹ theo tiêu chuẩn IEEE 12207 & OWASP Top 10.";
+                } else if (lower.contains("tài liệu") || lower.contains("swagger") || lower.contains("khởi tạo")) {
+                    priority = "LOW";
+                    estDays = 1;
+                }
+
+                result.add(TaskDecompositionResponse.DecomposedTaskItem.builder()
+                        .sprint(fullSprintName)
+                        .title(tTitle)
+                        .description("Triển khai hạng mục: " + tTitle + (scope.isEmpty() ? "" : " thuộc phạm vi " + scope + "."))
+                        .priority(priority)
+                        .estimatedDays(estDays)
+                        .bufferDays(bufDays)
+                        .assignedRole(role)
+                        .riskWarning(risk)
+                        .build());
+            }
+        }
+        return result;
+    }
+
     private String extractJson(String text) {
         if (text == null)
             return "{}";
-        int start = text.indexOf("{");
-        int end = text.lastIndexOf("}");
+        String cleaned = text.trim();
+        if (cleaned.startsWith("```json")) cleaned = cleaned.substring(7);
+        else if (cleaned.startsWith("```")) cleaned = cleaned.substring(3);
+        if (cleaned.endsWith("```")) cleaned = cleaned.substring(0, cleaned.length() - 3);
+        int start = cleaned.indexOf("{");
+        int end = cleaned.lastIndexOf("}");
         if (start >= 0 && end > start) {
-            return text.substring(start, end + 1);
+            String slice = cleaned.substring(start, end + 1);
+            // Safely strip trailing commas before ] or }
+            slice = slice.replaceAll(",\\s*([}\\]])", "$1");
+            return slice;
         }
-        return text;
+        return cleaned;
     }
 
     private AiThreadResponse mapToThreadResponse(AiThread entity) {
