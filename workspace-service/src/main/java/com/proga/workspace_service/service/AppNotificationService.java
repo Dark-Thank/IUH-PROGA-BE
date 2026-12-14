@@ -13,6 +13,7 @@ import com.proga.workspace_service.repository.TaskRepository;
 import com.proga.workspace_service.repository.WorkspaceRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
@@ -31,6 +32,9 @@ public class AppNotificationService {
     private final TaskRepository taskRepository;
     private final SpaceMemberRepository spaceMemberRepository;
     private final WorkspaceRepository workspaceRepository;
+
+    @Value("${app.frontend-url:https://iuh-proga-web-fe.vercel.app}")
+    private String frontendBaseUrl;
 
     /**
      * Tính toán mã Task-xx tương ứng trong Space (theo thứ tự Sprint và Backlog),
@@ -160,6 +164,7 @@ public class AppNotificationService {
                 : senderInfo.getOrDefault("name", "Lưu Ngọc Cao Sơn");
         String senderEmail = resolveUserEmail(assignedByUserId, true);
 
+        // Giao việc mới: chỉ gửi thông báo chuông trong hệ thống (không gửi email để tránh spam khi giao nhiều việc)
         dispatchNotification(
                 task.getOwnerId(),
                 task,
@@ -168,7 +173,8 @@ public class AppNotificationService {
                 "TASK_ASSIGNED",
                 taskCode,
                 sender + " (Quản lý dự án)",
-                senderEmail
+                senderEmail,
+                false
         );
     }
 
@@ -282,6 +288,7 @@ public class AppNotificationService {
 
         for (Long coordId : coordinators) {
             if (changedById != null && coordId.equals(changedById)) continue;
+            // Đổi trạng thái thông thường: chỉ thông báo chuông (không gửi email)
             dispatchNotification(
                     coordId,
                     task,
@@ -290,7 +297,8 @@ public class AppNotificationService {
                     "STATUS_CHANGED",
                     taskCode,
                     name + " (Thành viên thực thi)",
-                    senderEmail
+                    senderEmail,
+                    false
             );
         }
     }
@@ -328,6 +336,10 @@ public class AppNotificationService {
     }
 
     private void dispatchNotification(Long userId, Task task, String title, String content, String typeCode, String taskCode, String senderName, String replyToEmail) {
+        dispatchNotification(userId, task, title, content, typeCode, taskCode, senderName, replyToEmail, true);
+    }
+
+    private void dispatchNotification(Long userId, Task task, String title, String content, String typeCode, String taskCode, String senderName, String replyToEmail, boolean sendEmail) {
         CompletableFuture.runAsync(() -> {
             try {
                 Long workspaceId = null;
@@ -343,9 +355,12 @@ public class AppNotificationService {
                 Set<Long> coordinators = getSpaceCoordinatorUserIds(task.getSpaceId());
                 boolean isRecipientCoordinator = coordinators.contains(userId);
 
-                String recipientEmail = resolveUserEmail(userId, isRecipientCoordinator);
+                String recipientEmail = sendEmail ? resolveUserEmail(userId, isRecipientCoordinator) : null;
 
-                String actionUrl = "http://localhost:3000/workspaces/" + (workspaceId != null ? workspaceId : 1)
+                String baseUrl = (frontendBaseUrl != null && !frontendBaseUrl.isBlank())
+                        ? frontendBaseUrl.replaceAll("/+$", "")
+                        : "https://iuh-proga-web-fe.vercel.app";
+                String actionUrl = baseUrl + "/workspaces/" + (workspaceId != null ? workspaceId : 1)
                         + "/spaces/" + task.getSpaceId() + "?taskId=" + task.getId();
 
                 Map<String, Object> req = new HashMap<>();
@@ -362,13 +377,13 @@ public class AppNotificationService {
                 if (senderName != null) req.put("senderName", senderName);
                 if (replyToEmail != null) req.put("replyToEmail", replyToEmail);
 
-                if (recipientEmail != null && !recipientEmail.isBlank()) {
+                if (sendEmail && recipientEmail != null && !recipientEmail.isBlank()) {
                     req.put("recipientEmail", recipientEmail);
                 }
 
                 notificationClient.sendNotification(req);
-                log.info("Sent notification [{}] to user {} (taskCode: {}, email: {}, sender: {}, senderEmail: {})",
-                        typeCode, userId, taskCode, recipientEmail, senderName, replyToEmail);
+                log.info("Sent notification [{}] to user {} (taskCode: {}, sendEmail: {}, email: {})",
+                        typeCode, userId, taskCode, sendEmail, recipientEmail);
             } catch (Exception e) {
                 log.warn("Could not dispatch notification to notification-service: {}", e.getMessage());
             }

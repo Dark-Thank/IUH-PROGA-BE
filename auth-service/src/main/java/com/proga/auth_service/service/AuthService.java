@@ -1,9 +1,6 @@
 package com.proga.auth_service.service;
 
-import com.proga.auth_service.dto.AuthResponse;
-import com.proga.auth_service.dto.LoginRequest;
-import com.proga.auth_service.dto.RegisterRequest;
-import com.proga.auth_service.dto.UserResponse;
+import com.proga.auth_service.dto.*;
 
 public interface AuthService {
     UserResponse register(RegisterRequest request);
@@ -11,4 +8,10 @@ public interface AuthService {
     AuthResponse login(LoginRequest request);
 
     UserResponse getCurrentUser(long userId);
+
+    void sendForgotPasswordOtp(ForgotPasswordRequest request);
+
+    void resetPasswordWithOtp(ResetPasswordRequest request);
+
+    void changePassword(long userId, ChangePasswordRequest request);
 }
