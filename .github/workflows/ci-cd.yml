@@ -13,18 +13,8 @@ concurrency:
 
 jobs:
   ci-build:
-    name: Build & Verify (${{ matrix.service }})
+    name: Build & Verify All 6 Microservices
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        service:
-          - eureka-server
-          - api-gateway
-          - auth-service
-          - workspace-service
-          - ai-service
-          - notification-service
 
     steps:
       - name: Checkout repository
@@ -37,14 +27,37 @@ jobs:
           java-version: "21"
           cache: "maven"
 
-      - name: Run unit tests for ai-service
-        if: matrix.service == 'ai-service'
-        working-directory: ./ai-service
-        run: mvn -B test -Dtest=AiServiceStageFlowTest
+      - name: Clean stale Maven .lastUpdated markers
+        run: find ~/.m2/repository -name "*.lastUpdated" -delete 2>/dev/null || true
 
-      - name: Compile & package ${{ matrix.service }}
-        working-directory: ./${{ matrix.service }}
-        run: mvn -B clean package -DskipTests
+      - name: Build & verify all microservices (shared Maven cache to avoid Maven Central 429)
+        run: |
+          set -e
+          MVN_OPTS="-B -Daether.connector.basic.threads=2 -Daether.transport.http.retryHandler.count=5"
+
+          run_mvn_with_retry() {
+            local dir="$1"
+            shift
+            for attempt in 1 2 3; do
+              echo "==> [$dir] Attempt $attempt: mvn $*"
+              if (cd "$dir" && mvn $MVN_OPTS "$@"); then
+                return 0
+              fi
+              echo "WARN: [$dir] Maven failed on attempt $attempt, clearing .lastUpdated and retrying in 15s..."
+              find ~/.m2/repository -name "*.lastUpdated" -delete 2>/dev/null || true
+              sleep 15
+            done
+            return 1
+          }
+
+          run_mvn_with_retry "ai-service" test -Dtest=AiServiceStageFlowTest
+
+          for svc in eureka-server api-gateway auth-service workspace-service ai-service notification-service; do
+            echo "====================================================="
+            echo " Building $svc"
+            echo "====================================================="
+            run_mvn_with_retry "$svc" clean package -DskipTests
+          done
 
   cd-deploy-azure:
     name: Deploy Changed Services to Azure VM
