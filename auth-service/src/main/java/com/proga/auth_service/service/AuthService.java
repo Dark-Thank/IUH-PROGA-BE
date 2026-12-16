@@ -3,9 +3,13 @@ package com.proga.auth_service.service;
 import com.proga.auth_service.dto.*;
 
 public interface AuthService {
-    UserResponse register(RegisterRequest request);
+    AuthResponse register(RegisterRequest request);
 
     AuthResponse login(LoginRequest request);
+
+    AuthResponse verifyOtp(VerifyOtpRequest request);
+
+    AuthResponse resendOtp(ResendOtpRequest request);
 
     UserResponse getCurrentUser(long userId);
 

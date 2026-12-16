@@ -17,15 +17,35 @@ public class AuthController {
     private final AuthService authService;
 
     @PostMapping("/register")
-    public ResponseEntity<ApiResponse<UserResponse>> register(@Valid @RequestBody RegisterRequest request) {
-        UserResponse response = authService.register(request);
-        return ResponseEntity.ok(ApiResponse.success("Đăng ký tài khoản thành công", response));
+    public ResponseEntity<ApiResponse<AuthResponse>> register(@Valid @RequestBody RegisterRequest request) {
+        AuthResponse response = authService.register(request);
+        String msg = "Mã OTP 6 chữ số đã được gửi tới email " + response.getOtpEmail()
+                + ". Vui lòng xác thực để hoàn tất đăng ký.";
+        return ResponseEntity.ok(ApiResponse.success(msg, response));
     }
 
     @PostMapping("/login")
     public ResponseEntity<ApiResponse<AuthResponse>> login(@Valid @RequestBody LoginRequest request) {
         AuthResponse response = authService.login(request);
-        return ResponseEntity.ok(ApiResponse.success("Đăng nhập thành công", response));
+        String msg = "Mật khẩu chính xác. Mã OTP 6 chữ số đã được gửi tới email " + response.getOtpEmail()
+                + " để hoàn tất đăng nhập.";
+        return ResponseEntity.ok(ApiResponse.success(msg, response));
+    }
+
+    @PostMapping("/verify-otp")
+    public ResponseEntity<ApiResponse<AuthResponse>> verifyOtp(@Valid @RequestBody VerifyOtpRequest request) {
+        AuthResponse response = authService.verifyOtp(request);
+        String msg = "REGISTER".equalsIgnoreCase(response.getOtpPurpose())
+                ? "Xác thực OTP và đăng ký tài khoản thành công"
+                : "Xác thực OTP và đăng nhập thành công";
+        return ResponseEntity.ok(ApiResponse.success(msg, response));
+    }
+
+    @PostMapping("/resend-otp")
+    public ResponseEntity<ApiResponse<AuthResponse>> resendOtp(@Valid @RequestBody ResendOtpRequest request) {
+        AuthResponse response = authService.resendOtp(request);
+        String msg = "Đã gửi lại mã OTP 6 chữ số tới email " + response.getOtpEmail() + ".";
+        return ResponseEntity.ok(ApiResponse.success(msg, response));
     }
 
     @GetMapping("/me")
