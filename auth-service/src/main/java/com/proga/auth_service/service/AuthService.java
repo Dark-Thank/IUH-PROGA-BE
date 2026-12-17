@@ -17,5 +17,9 @@ public interface AuthService {
 
     void resetPasswordWithOtp(ResetPasswordRequest request);
 
+    String sendChangePasswordOtp(long userId);
+
     void changePassword(long userId, ChangePasswordRequest request);
+
+    void logout(long userId, String platform, String sessionId);
 }

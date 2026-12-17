@@ -32,27 +32,52 @@ public class JwtTokenProvider {
     }
 
     public String generateTokenFromUser(long userId, String username, Boolean isAdmin) {
+        return generateTokenFromUser(userId, username, isAdmin, null, null);
+    }
+
+    public String generateTokenFromUser(long userId, String username, Boolean isAdmin, String sessionId, String platform) {
         Date now = new Date();
         Date expiryDate = new Date(now.getTime() + jwtExpirationInMs);
 
-        return Jwts.builder()
+        JwtBuilder builder = Jwts.builder()
                 .subject(String.valueOf(userId))
                 .claim("username", username)
                 .claim("isAdmin", isAdmin)
                 .issuedAt(now)
-                .expiration(expiryDate)
+                .expiration(expiryDate);
+
+        if (sessionId != null && !sessionId.isBlank()) {
+            builder.claim("sid", sessionId);
+        }
+        if (platform != null && !platform.isBlank()) {
+            builder.claim("platform", platform);
+        }
+
+        return builder
                 .signWith(getSigningKey(), Jwts.SIG.HS256)
                 .compact();
     }
 
-    public long getUserIdFromJWT(String token) {
-        Claims claims = Jwts.parser()
+    public Claims getAllClaimsFromJWT(String token) {
+        return Jwts.parser()
                 .verifyWith(getSigningKey())
                 .build()
                 .parseSignedClaims(token)
                 .getPayload();
+    }
 
-        return Long.parseLong(claims.getSubject());
+    public long getUserIdFromJWT(String token) {
+        return Long.parseLong(getAllClaimsFromJWT(token).getSubject());
+    }
+
+    public String getSessionIdFromJWT(String token) {
+        Object sid = getAllClaimsFromJWT(token).get("sid");
+        return sid != null ? String.valueOf(sid) : null;
+    }
+
+    public String getPlatformFromJWT(String token) {
+        Object platform = getAllClaimsFromJWT(token).get("platform");
+        return platform != null ? String.valueOf(platform) : null;
     }
 
     public boolean validateToken(String authToken) {

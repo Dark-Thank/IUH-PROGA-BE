@@ -21,4 +21,7 @@ public class ChangePasswordRequest {
             message = "Mật khẩu mới phải có ít nhất 8 ký tự, gồm chữ hoa, chữ thường, chữ số và ký tự đặc biệt (không chứa khoảng trắng)"
     )
     private String newPassword;
+
+    @NotBlank(message = "Vui lòng nhập mã OTP 6 chữ số đã gửi về email của bạn")
+    private String otp;
 }

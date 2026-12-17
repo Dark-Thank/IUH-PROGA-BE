@@ -36,4 +36,7 @@ public class RegisterRequest {
 
     @Pattern(regexp = "^$|^[0-9+\\-\\s]{9,15}$", message = "Số điện thoại không hợp lệ (từ 9 đến 15 chữ số)")
     private String phoneNumber;
+
+    // Nền tảng đăng ký: "WEB" hoặc "MOBILE" (mặc định WEB)
+    private String platform;
 }

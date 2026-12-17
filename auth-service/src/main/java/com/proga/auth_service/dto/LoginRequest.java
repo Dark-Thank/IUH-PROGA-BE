@@ -15,4 +15,7 @@ public class LoginRequest {
 
     @NotBlank(message = "Password cannot be blank")
     private String password;
+
+    // Nền tảng đăng nhập: "WEB" hoặc "MOBILE" (mặc định WEB)
+    private String platform;
 }
