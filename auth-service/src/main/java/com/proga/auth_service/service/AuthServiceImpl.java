@@ -4,6 +4,7 @@ import com.proga.auth_service.dto.*;
 import com.proga.auth_service.exception.DuplicateResourceException;
 import com.proga.auth_service.model.User;
 import com.proga.auth_service.repository.UserRepository;
+import com.proga.auth_service.security.ActiveSessionService;
 import com.proga.auth_service.security.JwtTokenProvider;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -35,6 +36,7 @@ public class AuthServiceImpl implements AuthService {
     private final PasswordEncoder passwordEncoder;
     private final AuthenticationManager authenticationManager;
     private final JwtTokenProvider tokenProvider;
+    private final ActiveSessionService activeSessionService;
 
     @Value("${notification.service.url:http://notification-service:8084}")
     private String notificationServiceUrl;
@@ -60,6 +62,7 @@ public class AuthServiceImpl implements AuthService {
 
     private final SecureRandom secureRandom = new SecureRandom();
     private final Map<String, OtpRecord> forgotPasswordOtpStore = new ConcurrentHashMap<>();
+    private final Map<Long, OtpRecord> changePasswordOtpStore = new ConcurrentHashMap<>();
     private final Map<String, PendingAuthChallenge> pendingAuthChallenges = new ConcurrentHashMap<>();
 
     private static class OtpRecord {
@@ -77,14 +80,13 @@ public class AuthServiceImpl implements AuthService {
     }
 
     private enum OtpPurpose {
-        LOGIN,
         REGISTER
     }
 
     private static class PendingAuthChallenge {
         final String challengeId;
         final OtpPurpose purpose;
-        final Long userId;
+        final String platform;
         final String username;
         final String email;
         final String encodedPassword;
@@ -100,7 +102,7 @@ public class AuthServiceImpl implements AuthService {
         PendingAuthChallenge(
                 String challengeId,
                 OtpPurpose purpose,
-                Long userId,
+                String platform,
                 String username,
                 String email,
                 String encodedPassword,
@@ -113,7 +115,7 @@ public class AuthServiceImpl implements AuthService {
                 Instant sentAt) {
             this.challengeId = challengeId;
             this.purpose = purpose;
-            this.userId = userId;
+            this.platform = platform;
             this.username = username;
             this.email = email;
             this.encodedPassword = encodedPassword;
@@ -128,6 +130,9 @@ public class AuthServiceImpl implements AuthService {
         }
     }
 
+    /**
+     * Đăng ký tài khoản mới -> BẮT BUỘC xác thực OTP qua email thật mới tạo bản ghi User trong CSDL.
+     */
     @Override
     public AuthResponse register(RegisterRequest request) {
         purgeExpiredChallenges();
@@ -150,6 +155,7 @@ public class AuthServiceImpl implements AuthService {
                 ? request.getPhoneNumber().trim()
                 : null;
         String displayName = fullName != null ? fullName : normalizedUsername;
+        String platform = activeSessionService.normalizePlatform(request.getPlatform());
 
         String challengeId = UUID.randomUUID().toString();
         String otpCode = generateOtpCode();
@@ -159,7 +165,7 @@ public class AuthServiceImpl implements AuthService {
         PendingAuthChallenge challenge = new PendingAuthChallenge(
                 challengeId,
                 OtpPurpose.REGISTER,
-                null,
+                platform,
                 normalizedUsername,
                 normalizedEmail,
                 passwordEncoder.encode(request.getPassword()),
@@ -173,20 +179,24 @@ public class AuthServiceImpl implements AuthService {
         );
         pendingAuthChallenges.put(challengeId, challenge);
 
-        sendAuthOtpEmail(challenge);
+        sendRegisterOtpEmail(challenge);
         log.info("Generated registration OTP challenge {} for user {} (sent to {})",
                 challengeId, normalizedUsername, recipientEmail);
 
         return buildOtpChallengeResponse(challenge);
     }
 
+    /**
+     * Đăng nhập trực tiếp KHÔNG cần OTP.
+     * Cấp phiên đơn theo nền tảng (WEB / MOBILE): cho phép 1 Web + 1 Mobile cùng lúc,
+     * nhưng đăng nhập Web thứ 2 sẽ đá Web cũ (tương tự cho Mobile thứ 2).
+     */
     @Override
     public AuthResponse login(LoginRequest request) {
         purgeExpiredChallenges();
 
         String identifier = request.getUsernameOrEmail().trim();
 
-        // Giải quyết linh hoạt đăng nhập không phân biệt hoa/thường cho email, vẫn tương thích 100% tài khoản cũ
         User user = userRepository.findByUsername(identifier)
                 .or(() -> userRepository.findByEmailIgnoreCase(identifier))
                 .or(() -> userRepository.findByUsernameIgnoreCase(identifier))
@@ -203,37 +213,25 @@ public class AuthServiceImpl implements AuthService {
                     .orElseThrow(() -> new RuntimeException("Thông tin đăng nhập không hợp lệ."));
         }
 
-        String displayName = user.getFullName() != null && !user.getFullName().isBlank()
-                ? user.getFullName()
-                : user.getUsername();
+        String platform = activeSessionService.normalizePlatform(request.getPlatform());
+        String sessionId = activeSessionService.issueSession(user, platform);
 
-        String challengeId = UUID.randomUUID().toString();
-        String otpCode = generateOtpCode();
-        String recipientEmail = resolveOtpRecipient(user.getEmail());
-        Instant now = Instant.now();
-
-        PendingAuthChallenge challenge = new PendingAuthChallenge(
-                challengeId,
-                OtpPurpose.LOGIN,
+        String token = tokenProvider.generateTokenFromUser(
                 user.getId(),
                 user.getUsername(),
-                user.getEmail(),
-                null,
-                user.getFullName(),
-                user.getPhoneNumber(),
-                displayName,
-                recipientEmail,
-                otpCode,
-                now.plusSeconds(otpTtlSeconds),
-                now
+                user.getIsAdmin(),
+                sessionId,
+                platform
         );
-        pendingAuthChallenges.put(challengeId, challenge);
 
-        sendAuthOtpEmail(challenge);
-        log.info("Generated login OTP challenge {} for user {} (sent to {})",
-                challengeId, user.getUsername(), recipientEmail);
+        log.info("User {} logged in directly on {} (session {})", user.getUsername(), platform, sessionId);
 
-        return buildOtpChallengeResponse(challenge);
+        return AuthResponse.builder()
+                .accessToken(token)
+                .tokenType("Bearer")
+                .user(mapToResponse(user))
+                .otpRequired(false)
+                .build();
     }
 
     @Override
@@ -253,7 +251,7 @@ public class AuthServiceImpl implements AuthService {
 
             if (Instant.now().isAfter(challenge.expiresAt)) {
                 pendingAuthChallenges.remove(challengeId);
-                throw new RuntimeException("Mã OTP đã hết hạn (quá 5 phút). Vui lòng gửi lại mã hoặc đăng nhập lại.");
+                throw new RuntimeException("Mã OTP đã hết hạn (quá 5 phút). Vui lòng gửi lại mã hoặc đăng ký lại.");
             }
 
             if (!isBypassOtp(submittedOtp)) {
@@ -275,47 +273,45 @@ public class AuthServiceImpl implements AuthService {
                 log.info("Accepted temporary bypass OTP code for challenge {} ({})", challengeId, challenge.purpose);
             }
 
-            User authenticatedUser;
-            if (challenge.purpose == OtpPurpose.REGISTER) {
-                if (Boolean.TRUE.equals(userRepository.existsByUsernameIgnoreCase(challenge.username))) {
-                    pendingAuthChallenges.remove(challengeId);
-                    throw new DuplicateResourceException("Tên đăng nhập này đã được sử dụng.");
-                }
-                if (Boolean.TRUE.equals(userRepository.existsByEmailIgnoreCase(challenge.email))) {
-                    pendingAuthChallenges.remove(challengeId);
-                    throw new DuplicateResourceException("Email này đã được sử dụng bởi tài khoản khác.");
-                }
-
-                User newUser = User.builder()
-                        .username(challenge.username)
-                        .email(challenge.email)
-                        .password(challenge.encodedPassword)
-                        .fullName(challenge.fullName)
-                        .displayName(challenge.displayName)
-                        .phoneNumber(challenge.phoneNumber)
-                        .isAdmin(false)
-                        .build();
-
-                authenticatedUser = userRepository.save(newUser);
-                log.info("Registered and verified user {} via OTP", authenticatedUser.getUsername());
-            } else {
-                authenticatedUser = userRepository.findById(challenge.userId)
-                        .orElseThrow(() -> new RuntimeException("Không tìm thấy tài khoản người dùng."));
-                log.info("Verified login OTP for user {}", authenticatedUser.getUsername());
+            if (Boolean.TRUE.equals(userRepository.existsByUsernameIgnoreCase(challenge.username))) {
+                pendingAuthChallenges.remove(challengeId);
+                throw new DuplicateResourceException("Tên đăng nhập này đã được sử dụng.");
+            }
+            if (Boolean.TRUE.equals(userRepository.existsByEmailIgnoreCase(challenge.email))) {
+                pendingAuthChallenges.remove(challengeId);
+                throw new DuplicateResourceException("Email này đã được sử dụng bởi tài khoản khác.");
             }
 
+            User newUser = User.builder()
+                    .username(challenge.username)
+                    .email(challenge.email)
+                    .password(challenge.encodedPassword)
+                    .fullName(challenge.fullName)
+                    .displayName(challenge.displayName)
+                    .phoneNumber(challenge.phoneNumber)
+                    .isAdmin(false)
+                    .build();
+
+            User savedUser = userRepository.save(newUser);
             pendingAuthChallenges.remove(challengeId);
 
+            String platform = activeSessionService.normalizePlatform(challenge.platform);
+            String sessionId = activeSessionService.issueSession(savedUser, platform);
+
             String token = tokenProvider.generateTokenFromUser(
-                    authenticatedUser.getId(),
-                    authenticatedUser.getUsername(),
-                    authenticatedUser.getIsAdmin()
+                    savedUser.getId(),
+                    savedUser.getUsername(),
+                    savedUser.getIsAdmin(),
+                    sessionId,
+                    platform
             );
+
+            log.info("Registered and verified user {} via OTP on {}", savedUser.getUsername(), platform);
 
             return AuthResponse.builder()
                     .accessToken(token)
                     .tokenType("Bearer")
-                    .user(mapToResponse(authenticatedUser))
+                    .user(mapToResponse(savedUser))
                     .otpRequired(false)
                     .otpPurpose(challenge.purpose.name())
                     .build();
@@ -344,9 +340,8 @@ public class AuthServiceImpl implements AuthService {
             challenge.expiresAt = now.plusSeconds(otpTtlSeconds);
             challenge.attempts = 0;
 
-            sendAuthOtpEmail(challenge);
-            log.info("Resent {} OTP for challenge {} (sent to {})",
-                    challenge.purpose, challengeId, challenge.recipientEmail);
+            sendRegisterOtpEmail(challenge);
+            log.info("Resent REGISTER OTP for challenge {} (sent to {})", challengeId, challenge.recipientEmail);
 
             return buildOtpChallengeResponse(challenge);
         }
@@ -422,11 +417,51 @@ public class AuthServiceImpl implements AuthService {
                 .orElseThrow(() -> new RuntimeException("Không tìm thấy tài khoản gắn với email này."));
 
         user.setPassword(passwordEncoder.encode(request.getNewPassword()));
-        userRepository.save(user);
+        activeSessionService.revokeAllSessions(user);
         forgotPasswordOtpStore.remove(normalizedEmail);
         log.info("Password successfully reset via OTP for user {}", user.getUsername());
     }
 
+    /**
+     * Gửi mã OTP 6 chữ số tới email của tài khoản đang đăng nhập để xác nhận đổi mật khẩu.
+     */
+    @Override
+    public String sendChangePasswordOtp(long userId) {
+        purgeExpiredChallenges();
+
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new RuntimeException("Không tìm thấy tài khoản người dùng."));
+
+        OtpRecord existing = changePasswordOtpStore.get(userId);
+        Instant now = Instant.now();
+        if (existing != null && Duration.between(existing.sentAt, now).getSeconds() < otpResendCooldownSeconds) {
+            long waitSec = otpResendCooldownSeconds - Duration.between(existing.sentAt, now).getSeconds();
+            throw new RuntimeException("Vui lòng chờ " + waitSec + " giây trước khi yêu cầu gửi lại mã OTP.");
+        }
+
+        String otpCode = generateOtpCode();
+        changePasswordOtpStore.put(userId, new OtpRecord(otpCode, now.plusSeconds(otpTtlSeconds), now));
+
+        String displayName = user.getFullName() != null && !user.getFullName().isBlank()
+                ? user.getFullName()
+                : user.getUsername();
+
+        String recipientEmail = resolveOtpRecipient(user.getEmail());
+        String subject = "[IUH-PROGA] Mã OTP xác nhận đổi mật khẩu";
+        String body = "Xin chào " + displayName + ",\n\n"
+                + "Bạn vừa yêu cầu đổi mật khẩu cho tài khoản IUH-PROGA (" + user.getEmail() + ").\n"
+                + "Mã xác thực OTP của bạn là: " + otpCode + "\n\n"
+                + "Mã có hiệu lực trong vòng 5 phút. Tuyệt đối không chia sẻ mã này cho bất kỳ ai.\n"
+                + "Nếu bạn không thực hiện yêu cầu này, vui lòng bỏ qua email này và kiểm tra bảo mật tài khoản.";
+
+        dispatchOtpEmail(recipientEmail, subject, body);
+        log.info("Generated change-password OTP for user {} (sent to {})", user.getUsername(), recipientEmail);
+        return recipientEmail;
+    }
+
+    /**
+     * Xác thực mật khẩu cũ + mã OTP 6 chữ số -> đổi mật khẩu và thu hồi toàn bộ phiên đăng nhập.
+     */
     @Override
     public void changePassword(long userId, ChangePasswordRequest request) {
         User user = userRepository.findById(userId)
@@ -440,9 +475,43 @@ public class AuthServiceImpl implements AuthService {
             throw new RuntimeException("Mật khẩu mới phải khác mật khẩu hiện tại.");
         }
 
+        String submittedOtp = request.getOtp() != null ? request.getOtp().trim() : "";
+        OtpRecord record = changePasswordOtpStore.get(userId);
+        if (record == null) {
+            throw new RuntimeException("Bạn chưa yêu cầu mã OTP hoặc mã đã hết hạn. Vui lòng bấm 'Gửi mã OTP về email' trước.");
+        }
+
+        if (Instant.now().isAfter(record.expiresAt)) {
+            changePasswordOtpStore.remove(userId);
+            throw new RuntimeException("Mã OTP đã hết hạn (quá 5 phút). Vui lòng gửi lại mã mới.");
+        }
+
+        if (!isBypassOtp(submittedOtp)) {
+            record.attempts++;
+            if (record.attempts > maxOtpAttempts) {
+                changePasswordOtpStore.remove(userId);
+                throw new RuntimeException("Bạn đã nhập sai mã OTP quá " + maxOtpAttempts + " lần. Vui lòng yêu cầu mã OTP mới.");
+            }
+
+            if (!record.code.equals(submittedOtp)) {
+                int remaining = Math.max(0, maxOtpAttempts - record.attempts);
+                throw new RuntimeException(
+                        remaining > 0
+                                ? "Mã OTP không chính xác. Bạn còn " + remaining + " lần thử."
+                                : "Mã OTP không chính xác. Vui lòng yêu cầu gửi lại mã mới."
+                );
+            }
+        }
+
         user.setPassword(passwordEncoder.encode(request.getNewPassword()));
-        userRepository.save(user);
-        log.info("Password changed successfully for user {}", user.getUsername());
+        activeSessionService.revokeAllSessions(user);
+        changePasswordOtpStore.remove(userId);
+        log.info("Password changed with OTP and all sessions revoked for user {}", user.getUsername());
+    }
+
+    @Override
+    public void logout(long userId, String platform, String sessionId) {
+        activeSessionService.revokeSession(userId, platform, sessionId);
     }
 
     private AuthResponse buildOtpChallengeResponse(PendingAuthChallenge challenge) {
@@ -456,18 +525,10 @@ public class AuthServiceImpl implements AuthService {
                 .build();
     }
 
-    private void sendAuthOtpEmail(PendingAuthChallenge challenge) {
-        boolean isRegister = challenge.purpose == OtpPurpose.REGISTER;
-        String subject = isRegister
-                ? "[IUH-PROGA] Mã OTP xác thực đăng ký tài khoản"
-                : "[IUH-PROGA] Mã OTP xác thực đăng nhập";
-
-        String actionText = isRegister
-                ? "đăng ký tài khoản mới trên hệ thống IUH-PROGA"
-                : "đăng nhập vào hệ thống IUH-PROGA";
-
+    private void sendRegisterOtpEmail(PendingAuthChallenge challenge) {
+        String subject = "[IUH-PROGA] Mã OTP xác thực đăng ký tài khoản";
         String body = "Xin chào " + challenge.displayName + ",\n\n"
-                + "Bạn vừa thực hiện yêu cầu " + actionText + ".\n"
+                + "Bạn vừa thực hiện yêu cầu đăng ký tài khoản mới trên hệ thống IUH-PROGA.\n"
                 + "Tài khoản: " + challenge.username + " (" + challenge.email + ")\n"
                 + "Mã xác thực OTP của bạn là: " + challenge.otpCode + "\n\n"
                 + "Mã có hiệu lực trong vòng 5 phút. Tuyệt đối không chia sẻ mã này cho bất kỳ ai.\n"
@@ -495,6 +556,7 @@ public class AuthServiceImpl implements AuthService {
         Instant now = Instant.now();
         pendingAuthChallenges.entrySet().removeIf(entry -> now.isAfter(entry.getValue().expiresAt.plusSeconds(300)));
         forgotPasswordOtpStore.entrySet().removeIf(entry -> now.isAfter(entry.getValue().expiresAt.plusSeconds(300)));
+        changePasswordOtpStore.entrySet().removeIf(entry -> now.isAfter(entry.getValue().expiresAt.plusSeconds(300)));
     }
 
     private void dispatchOtpEmail(String recipientEmail, String subject, String body) {

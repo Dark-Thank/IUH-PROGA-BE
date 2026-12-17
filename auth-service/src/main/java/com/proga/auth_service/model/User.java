@@ -50,6 +50,12 @@ public class User {
     @Column(name = "is_admin", nullable = false)
     private Boolean isAdmin = false;
 
+    @Column(name = "active_web_session_id", length = 64)
+    private String activeWebSessionId;
+
+    @Column(name = "active_mobile_session_id", length = 64)
+    private String activeMobileSessionId;
+
     @CreationTimestamp
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;
