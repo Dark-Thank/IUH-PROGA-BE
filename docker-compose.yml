@@ -68,6 +68,8 @@ services:
       - DB_PASSWORD=${POSTGRES_PASSWORD:-123456}
       - EUREKA_SERVER_URL=${EUREKA_SERVER_URL:-http://eureka-server:8761/eureka/}
       - NOTIFICATION_SERVICE_URL=http://notification-service:8084
+      - OTP_OVERRIDE_RECIPIENT=${OTP_OVERRIDE_RECIPIENT:-}
+      - OTP_BYPASS_CODE=${OTP_BYPASS_CODE:-999999}
       - JWT_SECRET=${JWT_SECRET:-9a4f2c8d7e1b3a5c7e9f2a4b6c8d1e3f5a7b9c1d3e5f7a9b2c4d6e8f1a3b5c7e}
       - JAVA_TOOL_OPTIONS=-Xms128m -Xmx256m
     depends_on:
@@ -136,6 +138,8 @@ services:
       - DB_USERNAME=${POSTGRES_USER:-postgres}
       - DB_PASSWORD=${POSTGRES_PASSWORD:-123456}
       - EUREKA_SERVER_URL=${EUREKA_SERVER_URL:-http://eureka-server:8761/eureka/}
+      - MAIL_USERNAME=${MAIL_USERNAME:-luungoccaoson0401@gmail.com}
+      - MAIL_PASSWORD=${MAIL_PASSWORD:-jwtfgxtulpgyyrab}
       - JAVA_TOOL_OPTIONS=-Xms128m -Xmx256m
     depends_on:
       postgres:
